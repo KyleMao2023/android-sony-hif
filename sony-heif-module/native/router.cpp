@@ -2,9 +2,12 @@
 #include "stream.h"
 #include "codec_ffi.h"
 #include "decode_queue.h"
+#include "gainmap.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <new>
 #ifdef __ANDROID__
@@ -21,7 +24,11 @@ constexpr size_t kMaxInput=128u*1024u*1024u;
 class Router final:public HeifDecoder {
 public:
     explicit Router(HeifFactory original):original_(original?original():nullptr){}
-    ~Router()override{releasePixels();}
+    ~Router()override{
+        if(alive_)alive_->store(false,std::memory_order_release);
+        sony_heif::clearPendingGainmapForCurrentThread(this);
+        releasePixels();
+    }
     bool getEncodedColor(HeifEncodedColor* color)const override{
         return delegated_&&original_?original_->getEncodedColor(color):false;
     }
@@ -31,6 +38,9 @@ public:
         return delegated_&&original_?original_->setOutputColor(color):true;
     }
     bool init(HeifStream* stream,HeifFrameInfo* frame)override{
+        sony_heif::clearPendingGainmapForCurrentThread(nullptr);
+        gainmap_.reset();cacheKey_={};
+        if(gainmapConsumed_)gainmapConsumed_->store(false,std::memory_order_release);
         releasePixels();encoded_.reset();sony_=false;delegated_=false;initialized_=false;row_=0;decoded_=false;
         if(!stream)return false;
         try{
@@ -57,9 +67,14 @@ public:
             if(sony_hif_probe(encoded.data(),encoded.size(),&info_)!=0){HLOG("probe failed: %s",sony_hif_last_error());return false;}
             encoded_=std::make_shared<const std::vector<uint8_t>>(std::move(encoded));
             initialized_=true;
+            if(info_.hlg!=0){
+                cacheKey_=sony_heif::computeGainmapCacheKey(encoded_);
+                sony_heif::registerPendingInitForCurrentThread(this,alive_,gainmapConsumed_,cacheKey_,encoded_);
+            }
             fillFrame(frame);
-            HLOG("Sony primary %ux%u depth=%u chroma=%u HLG=%u grid=%ux%u",info_.width,info_.height,
-                info_.bit_depth,info_.chroma,info_.hlg,info_.grid_columns,info_.grid_rows);
+            HLOG("Sony primary %ux%u depth=%u chroma=%u HLG=%u primaries=%u p3=%d grid=%ux%u",info_.width,info_.height,
+                info_.bit_depth,info_.chroma,info_.hlg,info_.primaries,sony_heif::usesDisplayP3(info_)?1:0,
+                info_.grid_columns,info_.grid_rows);
             return true;
         }catch(...){HLOG("init allocation or stream exception");return false;}
     }
@@ -67,7 +82,10 @@ public:
         return delegated_&&original_?original_->getSequenceInfo(frame,count):false;
     }
     bool decode(HeifFrameInfo* frame)override{
-        if(delegated_)return original_&&original_->decode(frame);
+        if(delegated_){
+            sony_heif::clearPendingGainmapForCurrentThread(nullptr);
+            return original_&&original_->decode(frame);
+        }
         if(!sony_||!initialized_)return false;
         row_=0;
         if(!pixels_){
@@ -84,6 +102,34 @@ public:
                     static_cast<unsigned long long>(result.elapsedMs));
             }catch(...){HLOG("decode queue allocation exception");return false;}
         }
+        if(info_.hlg!=0){
+            if(!gainmap_&&pixels_){
+                const uint8_t* gmData=nullptr;size_t gmLen=0;float gmMaxRatio=1.0f;
+                int gmStatus=sony_hif_gainmap(pixels_->get(),&gmData,&gmLen,&gmMaxRatio);
+                if(gmStatus==1&&gmData&&gmLen>0&&gmMaxRatio>1.0f){
+                    try{
+                        auto payload=std::make_shared<sony_heif::GainmapPayload>();
+                        payload->imageBytes.assign(gmData,gmData+gmLen);
+                        payload->maxRatio=gmMaxRatio;
+                        gainmap_=std::move(payload);
+                        sony_heif::storeGainmapCache(cacheKey_,gainmap_);
+                    }catch(...){gainmap_.reset();}
+                }else if(gmStatus==0){
+                    sony_heif::storeGainmapCache(cacheKey_,nullptr);
+                    HLOG("HLG gainmap omitted (no significant HDR highlights); using Display P3 SDR");
+                }
+            }
+            if(!gainmapConsumed_||!gainmapConsumed_->load(std::memory_order_acquire)){
+                if(gainmap_){
+                    sony_heif::registerPendingGainmapForCurrentThread(this,alive_,gainmapConsumed_,cacheKey_,gainmap_);
+                }else{
+                    sony_heif::clearPendingGainmapForCurrentThread(nullptr);
+                }
+            }
+        }else{
+            gainmap_.reset();
+            sony_heif::clearPendingGainmapForCurrentThread(nullptr);
+        }
         decoded_=true;fillFrame(frame);return true;
     }
     bool decodeSequence(int index,HeifFrameInfo* frame)override{
@@ -93,13 +139,20 @@ public:
         if(delegated_)return original_&&original_->getScanline(dst);
         if(!decoded_||!pixels_||!dst||row_>=info_.height)return false;
         if(sony_hif_row(pixels_->get(),row_,static_cast<uint32_t>(format_),dst,rowBytes())!=0)return false;
-        ++row_;if(row_==info_.height)releasePixels();
+        ++row_;
+        if(gainmap_&&(row_==info_.height||(row_&511u)==0u)){
+            sony_heif::touchPendingGainmapForCurrentThread(this);
+        }
+        if(row_==info_.height)releasePixels();
         return true;
     }
     size_t skipScanlines(size_t count)override{
         if(delegated_)return original_?original_->skipScanlines(count):0;
         if(!decoded_||row_>=info_.height)return 0;
         size_t skipped=std::min(count,size_t(info_.height-row_));row_+=static_cast<uint32_t>(skipped);
+        if(gainmap_&&(row_==info_.height||(row_&511u)==0u)){
+            sony_heif::touchPendingGainmapForCurrentThread(this);
+        }
         if(row_==info_.height)releasePixels();
         return skipped;
     }
@@ -112,10 +165,23 @@ private:
         if(!frame)return;
         frame->mWidth=info_.width;frame->mHeight=info_.height;frame->mRotationAngle=0;
         frame->mBytesPerPixel=format_==kHeifColorFormat_RGB565?2:4;frame->mDurationUs=0;
-        frame->mBitDepth=info_.bit_depth;frame->mIccData.clear();
+        frame->mBitDepth=info_.bit_depth;
+        if(sony_heif::usesDisplayP3(info_)){
+            const auto& icc=sony_heif::displayP3IccProfile();
+            if(frame->mIccData.size()!=icc.size()||
+               std::memcmp(frame->mIccData.data(),icc.data(),icc.size())!=0){
+                frame->mIccData.assign(icc.begin(),icc.end());
+            }
+        }else{
+            frame->mIccData.clear();
+        }
     }
     void releasePixels(){pixels_.reset();}
     std::unique_ptr<HeifDecoder> original_;
+    std::shared_ptr<std::atomic<bool>> alive_=std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<bool>> gainmapConsumed_=std::make_shared<std::atomic<bool>>(false);
+    sony_heif::GainmapCacheKey cacheKey_{};
+    std::shared_ptr<const sony_heif::GainmapPayload> gainmap_;
     EncodedImage encoded_;
     HifInfo info_{};
     std::shared_ptr<const SharedDecode>pixels_;

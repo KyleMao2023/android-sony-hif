@@ -10,10 +10,21 @@ pub struct HifInfo {
     pub bit_depth: u32,
     pub chroma: u32,
     pub hlg: u32,
+    pub primaries: u32,
     pub grid_rows: u32,
     pub grid_columns: u32,
     pub tile_width: u32,
     pub tile_height: u32,
+}
+
+pub const PRIMARIES_BT709: u32 = 1;
+pub const PRIMARIES_BT2020: u32 = 9;
+pub const PRIMARIES_DISPLAY_P3: u32 = 12;
+pub const GAINMAP_MAX_RATIO_CAP: f32 = 4.0;
+pub const GAINMAP_MIN_RATIO_THRESHOLD: f32 = 1.25;
+
+pub fn uses_display_p3(info: &HifInfo) -> bool {
+    info.hlg != 0 || info.primaries == PRIMARIES_BT2020 || info.primaries == PRIMARIES_DISPLAY_P3
 }
 
 pub const MAX_INPUT: usize = 128 * 1024 * 1024;
@@ -108,12 +119,18 @@ pub fn probe_bytes(bytes: &[u8]) -> Result<HifInfo, String> {
         ChromaFormat::Yuv422 => 2, ChromaFormat::Yuv444 => 3 };
     let g = p.grid;
     Ok(HifInfo { width:p.width, height:p.height, bit_depth:p.bit_depth.into(), chroma,
-        hlg:u32::from(color.transfer == 18), grid_rows:g.map_or(1, |g|g.rows),
-        grid_columns:g.map_or(1, |g|g.columns), tile_width:g.map_or(p.width, |g|g.tile_width),
-        tile_height:g.map_or(p.height, |g|g.tile_height) })
+        hlg:u32::from(color.transfer == 18), primaries:u32::from(color.primaries),
+        grid_rows:g.map_or(1, |g|g.rows), grid_columns:g.map_or(1, |g|g.columns),
+        tile_width:g.map_or(p.width, |g|g.tile_width), tile_height:g.map_or(p.height, |g|g.tile_height) })
 }
 
-pub struct Decoded { pub info:HifInfo, pub pixels:Vec<u8>, _reservation:Option<DecodeReservation> }
+pub struct Decoded {
+    pub info: HifInfo,
+    pub pixels: Vec<u8>,
+    pub gainmap_png: Vec<u8>,
+    pub gainmap_max_ratio: f32,
+    _reservation: Option<DecodeReservation>,
+}
 pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     let reservation=DecodeReservation::acquire(&DECODE_SLOT)?;
     let info=probe_bytes(bytes)?;
@@ -122,42 +139,291 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     options.threads=Some(2);
     let image=heic_rs::decode(bytes,&options).map_err(|e|e.to_string())?;
     if (image.width,image.height)!=(info.width,info.height) { return Err("decoded dimensions differ from metadata".into()); }
-    Ok(Decoded{info,pixels:image.data,_reservation:Some(reservation)})
+    let (gainmap_png, gainmap_max_ratio) = if info.hlg != 0 {
+        build_hlg_gainmap_png(info.width, info.height, &image.data)
+    } else {
+        (Vec::new(), 1.0)
+    };
+    Ok(Decoded{info,pixels:image.data,gainmap_png,gainmap_max_ratio,_reservation:Some(reservation)})
 }
 
-struct HlgTables { inverse:Vec<f32>, output:Vec<u16> }
+struct HlgTables { inverse:Vec<f32>, output:Vec<u16>, srgb_eotf:Vec<f32>, srgb_oetf:Vec<u16> }
 static HLG_TABLES:OnceLock<HlgTables> = OnceLock::new();
 fn hlg_tables() -> &'static HlgTables {
     HLG_TABLES.get_or_init(|| {
         let mut inverse=Vec::with_capacity(65536);
         let mut output=Vec::with_capacity(65536);
+        let mut srgb_eotf=Vec::with_capacity(65536);
+        let mut srgb_oetf=Vec::with_capacity(65536);
         for i in 0..=65535 {
             let v=i as f32/65535.0;
             inverse.push(if v<=0.5 {v*v/3.0} else {(((v-0.55991073)/0.17883277).exp()+0.28466892)/12.0});
-            // Deliberate SDR viewing curve: exposure 2.4, ACES fitted curve, sRGB OETF.
-            // This is not a calibrated BT.2100 display rendering or Sony-equivalent transform.
+            // Deliberate SDR viewing curve: exposure 2.4, ACES fitted curve, Display P3 / sRGB OETF.
             let x=v*2.0*2.4;
             let linear=((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)).clamp(0.0,1.0);
             let s=if linear<=0.0031308 {12.92*linear} else {1.055*linear.powf(1.0/2.4)-0.055};
             output.push((s.clamp(0.0,1.0)*65535.0+0.5) as u16);
+            srgb_eotf.push(if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)});
+            let o=if v<=0.0031308 {12.92*v} else {1.055*v.powf(1.0/2.4)-0.055};
+            srgb_oetf.push((o.clamp(0.0,1.0)*65535.0+0.5) as u16);
         }
-        HlgTables{inverse,output}
+        HlgTables{inverse,output,srgb_eotf,srgb_oetf}
     })
 }
+
+// BT.2020 Linear (D65) -> Display P3 Linear (D65).
+#[inline]
+fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
+    [
+         1.343578*r - 0.282180*g - 0.061399*b,
+        -0.065297*r + 1.075788*g - 0.010490*b,
+         0.002822*r - 0.019598*g + 1.016777*b,
+    ]
+}
+
+#[inline]
+fn aces_linear(v:f32) -> f32 {
+    let x=v.clamp(0.0,2.0)*2.4;
+    ((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)).clamp(0.0,1.0)
+}
+
 pub fn hlg_to_sdr(rgb:[u16;3]) -> [u16;3] {
     let t=hlg_tables();
     let [r,g,b]=rgb.map(|v|t.inverse[v as usize]);
-    let linear=[1.6605*r-0.5876*g-0.0728*b,-0.1246*r+1.1329*g-0.0083*b,-0.0182*r-0.1006*g+1.1187*b];
+    let linear=bt2020_to_p3(r,g,b);
     linear.map(|v|t.output[(v.clamp(0.0,2.0)*32767.5+0.5) as usize])
 }
+
+pub fn bt2020_sdr_to_p3(rgb:[u16;3]) -> [u16;3] {
+    let t=hlg_tables();
+    let [r,g,b]=rgb.map(|v|t.srgb_eotf[v as usize]);
+    let linear=bt2020_to_p3(r,g,b);
+    linear.map(|v|t.srgb_oetf[(v.clamp(0.0,1.0)*65535.0+0.5) as usize])
+}
+
+// Mobile ambient HLG linear scale: maps BT.2408 diffuse white (HLG 0.75, E=0.26496256)
+// to 1.15x linear SDR white without dark-room OOTF (gamma=1.2) midtone crushing.
+const HLG_MOBILE_HDR_SCALE: f32 = 4.34;
+
+pub fn hlg_gain_ratio_from_linear_bt2020(r:f32, g:f32, b:f32) -> f32 {
+    let y_s=(0.2627*r+0.6780*g+0.0593*b).max(0.0);
+    let max_hdr=r.max(g).max(b).max(0.0);
+    let e_eff=0.7*y_s+0.3*max_hdr;
+    let [pr,pg,pb]=bt2020_to_p3(r,g,b);
+    let sr=aces_linear(pr);
+    let sg=aces_linear(pg);
+    let sb=aces_linear(pb);
+    let l_sdr=0.2289746*sr+0.6917385*sg+0.0792869*sb;
+    let s_eff=0.7*l_sdr+0.3*sr.max(sg).max(sb);
+    // Keep shadows and normal midtones (s_eff <= 0.25) strictly at 1.0x SDR,
+    // then smoothly release ACES highlight compression across upper midtones and highlights.
+    if s_eff<=0.25 { return 1.0; }
+    let l_hdr=e_eff*HLG_MOBILE_HDR_SCALE;
+    if l_hdr<=s_eff { return 1.0; }
+    let t=((s_eff-0.25)/(0.55-0.25)).clamp(0.0,1.0);
+    let w=t*t*(3.0-2.0*t);
+    let raw_ratio=(l_hdr/s_eff).max(1.0);
+    (1.0+w*(raw_ratio-1.0)).clamp(1.0,GAINMAP_MAX_RATIO_CAP)
+}
+
+pub fn encode_gain_ratio_u8(ratio:f32, max_ratio:f32) -> u8 {
+    if !(max_ratio>1.0) || !(ratio>1.0) { return 0; }
+    let norm=(ratio.clamp(1.0,max_ratio).log2()/max_ratio.log2()).clamp(0.0,1.0);
+    (norm*255.0+0.5).clamp(0.0,255.0) as u8
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    crc = crc32_update(crc, tag);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+// Encodes an 8-bit grayscale image as an uncompressed (zlib stored-block) PNG.
+// Skia's SkPngCodec decodes PNG color_type=0 as SkEncodedInfo::kGray_Color ->
+// SkColorType::kGray_8 (ALPHA_8), hitting Android's single-channel Gainmap fast path
+// with zero external compression crates.
+pub fn encode_gray8_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
+    assert_eq!(gray.len(), (width as usize) * (height as usize));
+    let raw_len = (height as usize) * (width as usize + 1);
+    let num_blocks = raw_len.div_ceil(65535).max(1);
+    let zlib_len = 2 + raw_len + num_blocks * 5 + 4;
+    let mut zlib = Vec::with_capacity(zlib_len);
+    zlib.push(0x78);
+    zlib.push(0x01);
+
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in gray.chunks_exact(width as usize) {
+        raw.push(0); // PNG filter type 0 (None)
+        raw.extend_from_slice(row);
+    }
+
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in raw.chunks(5552) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
+    }
+
+    let mut pos = 0;
+    while pos < raw.len() {
+        let len = (raw.len() - pos).min(65535);
+        let is_last = pos + len == raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len16 = len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 0; // grayscale
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+pub fn gainmap_dimensions(width: u32, height: u32) -> (u32, u32, u32) {
+    let mut step = 1u32;
+    while width.max(height) / step > 1280 {
+        step *= 2;
+    }
+    ((width / step).max(1), (height / step).max(1), step)
+}
+
+pub fn build_hlg_gainmap_png(width: u32, height: u32, pixels: &[u8]) -> (Vec<u8>, f32) {
+    if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) * 6 {
+        return (Vec::new(), 1.0);
+    }
+    let t = hlg_tables();
+    let (gw, gh, step) = gainmap_dimensions(width, height);
+    let count = (gw as usize) * (gh as usize);
+    let mut ratios = vec![1.0f32; count];
+    let mut hist = [0u32; 256];
+    let row_bytes = (width as usize) * 6;
+    let offsets: &[(u32, u32)] = if step >= 4 {
+        let q1 = step / 4;
+        let q3 = (step * 3) / 4;
+        &[(q1, q1), (q3, q1), (q1, q3), (q3, q3)]
+    } else if step >= 2 {
+        &[(0, 0), (1, 0), (0, 1), (1, 1)]
+    } else {
+        &[(0, 0)]
+    };
+    let inv_n = 1.0 / (offsets.len() as f32);
+    let mut peak_ratio = 1.0f32;
+    for gy in 0..gh {
+        let base_y = gy * step;
+        let out_row = &mut ratios[(gy as usize) * (gw as usize)..((gy + 1) as usize) * (gw as usize)];
+        for gx in 0..gw {
+            let base_x = gx * step;
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            for &(ox, oy) in offsets {
+                let x = (base_x + ox).min(width - 1) as usize;
+                let y = (base_y + oy).min(height - 1) as usize;
+                let idx = y * row_bytes + x * 6;
+                let r16 = u16::from_ne_bytes([pixels[idx], pixels[idx + 1]]);
+                let g16 = u16::from_ne_bytes([pixels[idx + 2], pixels[idx + 3]]);
+                let b16 = u16::from_ne_bytes([pixels[idx + 4], pixels[idx + 5]]);
+                sr += t.inverse[r16 as usize];
+                sg += t.inverse[g16 as usize];
+                sb += t.inverse[b16 as usize];
+            }
+            let ratio = hlg_gain_ratio_from_linear_bt2020(sr * inv_n, sg * inv_n, sb * inv_n);
+            out_row[gx as usize] = ratio;
+            if ratio > peak_ratio { peak_ratio = ratio; }
+            let bin = (((ratio - 1.0) / (GAINMAP_MAX_RATIO_CAP - 1.0)) * 255.0 + 0.5)
+                .clamp(0.0, 255.0) as usize;
+            hist[bin] += 1;
+        }
+    }
+
+    // Use a robust p99.9 peak on real photos so isolated hot pixels cannot inflate desiredRatio,
+    // while small synthetic images use exact peak_ratio.
+    let actual_max_ratio = if count >= 2000 {
+        let target = (count * 999) / 1000;
+        let mut acc = 0usize;
+        let mut p999 = 1.0f32;
+        for (bin, &c) in hist.iter().enumerate() {
+            acc += c as usize;
+            if acc >= target {
+                p999 = 1.0 + (bin as f32 / 255.0) * (GAINMAP_MAX_RATIO_CAP - 1.0);
+                break;
+            }
+        }
+        p999.min(peak_ratio).clamp(1.0, GAINMAP_MAX_RATIO_CAP)
+    } else {
+        peak_ratio.clamp(1.0, GAINMAP_MAX_RATIO_CAP)
+    };
+
+    // Skip Gainmap injection when the photo has negligible HDR highlights to avoid
+    // triggering COLOR_MODE_HDR headroom dimming for no visual gain.
+    if actual_max_ratio < GAINMAP_MIN_RATIO_THRESHOLD {
+        return (Vec::new(), 1.0);
+    }
+
+    let inv_log2_max = 1.0 / actual_max_ratio.log2();
+    let mut gray = vec![0u8; count];
+    for (out, &ratio) in gray.iter_mut().zip(ratios.iter()) {
+        if ratio > 1.0 {
+            let norm = (ratio.min(actual_max_ratio).log2() * inv_log2_max).clamp(0.0, 1.0);
+            *out = (norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+    (encode_gray8_png(gw, gh, &gray), actual_max_ratio)
+}
+
 pub fn write_row(image:&Decoded, row:u32, format:u32, dst:&mut[u8]) -> Result<(),String> {
     let bpp=match format {0=>2,1..=3=>4,_=>return Err("unsupported output format".into())};
     if row>=image.info.height || dst.len()<image.info.width as usize*bpp {return Err("row buffer bounds".into());}
     let start=row as usize*image.info.width as usize*6;
     let src=&image.pixels[start..start+image.info.width as usize*6];
+    let is_hlg=image.info.hlg!=0;
+    let is_bt2020_sdr=!is_hlg && image.info.primaries==PRIMARIES_BT2020;
     for (p,out) in src.chunks_exact(6).zip(dst.chunks_exact_mut(bpp)) {
         let mut rgb=[u16::from_ne_bytes([p[0],p[1]]),u16::from_ne_bytes([p[2],p[3]]),u16::from_ne_bytes([p[4],p[5]])];
-        if image.info.hlg!=0 {rgb=hlg_to_sdr(rgb);}
+        if is_hlg {rgb=hlg_to_sdr(rgb);}
+        else if is_bt2020_sdr {rgb=bt2020_sdr_to_p3(rgb);}
         let [r,g,b]=rgb.map(u32::from);
         let q=|v:u32,m:u32| (v*m+32767)/65535;
         match format {
@@ -199,6 +465,27 @@ pub unsafe extern "C" fn sony_hif_row(image:*const Decoded,row:u32,format:u32,ds
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sony_hif_gainmap(
+    image:*const Decoded,
+    out_data:*mut *const u8,
+    out_len:*mut usize,
+    out_max_ratio:*mut f32,
+) -> i32 {
+    if image.is_null() || out_data.is_null() || out_len.is_null() || out_max_ratio.is_null() {return -1;}
+    match catch_unwind(AssertUnwindSafe(|| {
+        let img=unsafe{&*image};
+        if img.gainmap_png.is_empty() || !(img.gainmap_max_ratio > 1.0) {
+            unsafe{out_data.write(std::ptr::null());out_len.write(0);out_max_ratio.write(1.0);}
+            0
+        } else {
+            unsafe{out_data.write(img.gainmap_png.as_ptr());out_len.write(img.gainmap_png.len());out_max_ratio.write(img.gainmap_max_ratio);}
+            1
+        }
+    })) {
+        Ok(code)=>code,Err(_)=>{report_error("gainmap panic contained");-1}
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sony_hif_free(image:*mut Decoded) {if !image.is_null(){drop(unsafe{Box::from_raw(image)});}}
 
 #[cfg(test)]
@@ -212,13 +499,86 @@ pub fn sample_path(name: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn verify_gray8_png(png: &[u8], expected_w: u32, expected_h: u32) -> Vec<u8> {
+        assert!(png.len() > 8 + 25 + 12 + 12);
+        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut pos = 8usize;
+        let mut seen_ihdr = false;
+        let mut seen_iend = false;
+        let mut zlib = Vec::new();
+        while pos < png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let tag = &png[pos + 4..pos + 8];
+            let data = &png[pos + 8..pos + 8 + len];
+            let crc_read = u32::from_be_bytes(png[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            let crc_calc = !crc32_update(crc32_update(0xFFFF_FFFF, tag), data);
+            assert_eq!(crc_read, crc_calc, "PNG chunk CRC mismatch for {:?}", std::str::from_utf8(tag));
+            match tag {
+                b"IHDR" => {
+                    assert_eq!(len, 13);
+                    assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), expected_w);
+                    assert_eq!(u32::from_be_bytes(data[4..8].try_into().unwrap()), expected_h);
+                    assert_eq!(data[8], 8, "bit depth must be 8");
+                    assert_eq!(data[9], 0, "color type must be 0 (Grayscale for SkColorType::kGray_8)");
+                    assert_eq!(&data[10..13], &[0, 0, 0]);
+                    seen_ihdr = true;
+                }
+                b"IDAT" => zlib.extend_from_slice(data),
+                b"IEND" => {
+                    assert_eq!(len, 0);
+                    seen_iend = true;
+                }
+                _ => panic!("unexpected chunk"),
+            }
+            pos += 12 + len;
+        }
+        assert!(seen_ihdr && seen_iend && pos == png.len());
+        // Verify RFC 1950 zlib header + stored deflate blocks + Adler-32.
+        assert!(zlib.len() >= 6);
+        assert_eq!(zlib[0], 0x78);
+        assert_eq!(((u16::from(zlib[0]) << 8) | u16::from(zlib[1])) % 31, 0);
+        let mut zpos = 2usize;
+        let mut raw = Vec::new();
+        loop {
+            let hdr = zlib[zpos];
+            assert_eq!(hdr & 0xfe, 0, "expected stored deflate block");
+            let blen = u16::from_le_bytes([zlib[zpos + 1], zlib[zpos + 2]]);
+            let bnlen = u16::from_le_bytes([zlib[zpos + 3], zlib[zpos + 4]]);
+            assert_eq!(blen, !bnlen);
+            zpos += 5;
+            raw.extend_from_slice(&zlib[zpos..zpos + blen as usize]);
+            zpos += blen as usize;
+            if (hdr & 1) != 0 { break; }
+        }
+        assert_eq!(zpos + 4, zlib.len());
+        let adler_read = u32::from_be_bytes(zlib[zpos..zpos + 4].try_into().unwrap());
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        assert_eq!(adler_read, (s2 << 16) | s1, "Adler-32 mismatch");
+        assert_eq!(raw.len(), (expected_h as usize) * (expected_w as usize + 1));
+        let mut pixels = Vec::with_capacity((expected_w as usize) * (expected_h as usize));
+        for row in raw.chunks_exact(expected_w as usize + 1) {
+            assert_eq!(row[0], 0);
+            pixels.extend_from_slice(&row[1..]);
+        }
+        pixels
+    }
+
     #[test]
     fn probes_real_sony_primary_and_grid() {
-        for (name, chroma, hlg) in [("hif420.HIF", 1, 0), ("hif422.HIF", 2, 0), ("hif422hlg.HIF", 2, 1)] {
+        for (name, chroma, hlg, primaries) in [
+            ("hif420.HIF", 1, 0, PRIMARIES_BT709),
+            ("hif422.HIF", 2, 0, PRIMARIES_BT709),
+            ("hif422hlg.HIF", 2, 1, PRIMARIES_BT2020),
+        ] {
             let bytes = std::fs::read(sample_path(name)).expect("Sony sample required");
             let got = probe_bytes(&bytes).expect("must probe the primary Sony image");
-            assert_eq!(got, HifInfo { width: 9504, height: 6336, bit_depth: 10, chroma, hlg,
+            assert_eq!(got, HifInfo { width: 9504, height: 6336, bit_depth: 10, chroma, hlg, primaries,
                 grid_rows: 3, grid_columns: 3, tile_width: 3200, tile_height: 2112 });
+            assert_eq!(uses_display_p3(&got), hlg != 0);
         }
     }
 
@@ -296,7 +656,10 @@ mod tests {
     #[test]
     fn packs_android_pixel_formats_and_checks_row_bounds() {
         let pixels = [65535u16, 0, 32768].into_iter().flat_map(u16::to_ne_bytes).collect();
-        let image=Decoded{info:HifInfo{width:1,height:1,..Default::default()},pixels,_reservation:None};
+        let image=Decoded{
+            info:HifInfo{width:1,height:1,primaries:PRIMARIES_BT709,..Default::default()},
+            pixels,gainmap_png:Vec::new(),gainmap_max_ratio:1.0,_reservation:None,
+        };
         let mut dst=[0u8;4];
         write_row(&image,0,1,&mut dst).unwrap(); assert_eq!(dst,[255,0,128,255]);
         write_row(&image,0,2,&mut dst).unwrap(); assert_eq!(dst,[128,0,255,255]);
@@ -309,24 +672,121 @@ mod tests {
     }
 
     #[test]
-    fn hlg_viewing_transform_is_finite_neutral_and_monotonic() {
+    fn hlg_p3_viewing_transform_is_finite_neutral_monotonic_and_wider_gamut() {
         assert_eq!(hlg_to_sdr([0;3]),[0;3]);
         let mid=hlg_to_sdr([32768;3]);
-        assert!((38000..39000).contains(&mid[0]),"HLG 0.5 through documented viewing curve: {mid:?}");
-        assert!(mid.iter().max().unwrap()-mid.iter().min().unwrap() < 20);
+        assert!((38000..39000).contains(&mid[0]),"HLG 0.5 through Display P3 viewing curve: {mid:?}");
+        assert!(mid.iter().max().unwrap()-mid.iter().min().unwrap() < 4, "neutral gray drift: {mid:?}");
         let mut previous=0;
         for v in (0..=65535).step_by(1024) { let out=hlg_to_sdr([v;3]); assert!(out[0]>=previous); previous=out[0]; }
+        // Pure saturated BT.2020 green in Display P3 must preserve green dominance with less clipping than sRGB.
+        let green = hlg_to_sdr([0, 49152, 0]);
+        assert!(green[1] > 40000 && green[0] == 0 && green[2] == 0);
+        // Non-HLG BT.2020 -> Display P3 preserves neutral gray accurately.
+        let gray_p3 = bt2020_sdr_to_p3([32768; 3]);
+        assert!(gray_p3.iter().max().unwrap() - gray_p3.iter().min().unwrap() <= 2);
+        assert!((gray_p3[0] as i32 - 32768).abs() <= 2);
+    }
+
+    #[test]
+    fn hlg_gainmap_png_dimensions_curve_dynamic_ratio_and_ffi_contract() {
+        assert_eq!(gainmap_dimensions(9504, 6336), (1188, 792, 8));
+        assert_eq!(gainmap_dimensions(4000, 3000), (1000, 750, 4));
+        assert_eq!(gainmap_dimensions(640, 480), (640, 480, 1));
+
+        // 1. Full-range ramp HLG 0.0 -> 1.0 reaches GAINMAP_MAX_RATIO_CAP (4.0).
+        let (w, h) = (16u32, 4u32);
+        let mut pixels = Vec::with_capacity((w * h * 6) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = ((x as u32 * 65535) / (w - 1)) as u16;
+                for _c in 0..3 { pixels.extend_from_slice(&v.to_ne_bytes()); }
+            }
+        }
+        let (png, max_ratio) = build_hlg_gainmap_png(w, h, &pixels);
+        assert_eq!(max_ratio, GAINMAP_MAX_RATIO_CAP);
+        let gray = verify_gray8_png(&png, w, h);
+        // Shadows and dark midtones stay at 0; peak white hits 255; monotonic across ramp.
+        assert_eq!(gray[0], 0);
+        assert_eq!(gray[6], 0); // v = 0.40
+        assert!(gray[12] > 100, "HLG 0.80 highlight must have strong gainmap weight: {}", gray[12]);
+        assert_eq!(gray[15], 255);
+        for x in 1..w as usize {
+            assert!(gray[x] >= gray[x - 1], "gainmap must be monotonic: {:?}", &gray[..w as usize]);
+        }
+
+        // 2. Moderate-highlight image (peak HLG = 0.80) gets dynamic maxRatio (~1.96, < 2.5)
+        //    AND still normalizes its brightest pixel to g8 = 255 (full 8-bit precision).
+        let mut mod_pixels = Vec::with_capacity((w * h * 6) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = ((x as u32 * 52428) / (w - 1)) as u16; // 0.0 -> 0.80
+                for _c in 0..3 { mod_pixels.extend_from_slice(&v.to_ne_bytes()); }
+            }
+        }
+        let (mod_png, mod_ratio) = build_hlg_gainmap_png(w, h, &mod_pixels);
+        assert!(
+            mod_ratio > 1.7 && mod_ratio < 2.4,
+            "moderate highlight photo should report dynamic maxRatio, got {mod_ratio}"
+        );
+        let mod_gray = verify_gray8_png(&mod_png, w, h);
+        assert_eq!(mod_gray[0], 0);
+        assert_eq!(mod_gray[15], 255);
+
+        // 3. Flat/low-highlight HLG photo (max HLG = 0.55) omits Gainmap completely
+        //    so MIUI Gallery stays in Display P3 SDR without flash-dimming into COLOR_MODE_HDR.
+        let mut flat_pixels = Vec::with_capacity((w * h * 6) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = ((x as u32 * 36044) / (w - 1)) as u16; // 0.0 -> 0.55
+                for _c in 0..3 { flat_pixels.extend_from_slice(&v.to_ne_bytes()); }
+            }
+        }
+        let (flat_png, flat_ratio) = build_hlg_gainmap_png(w, h, &flat_pixels);
+        assert!(flat_png.is_empty(), "low-highlight HLG photo must skip gainmap");
+        assert_eq!(flat_ratio, 1.0);
+
+        // 4. Verify FFI export for both HLG (present) and non-HLG/flat (absent).
+        let hlg_img = Decoded {
+            info: HifInfo { width: w, height: h, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() },
+            pixels: Vec::new(), gainmap_png: png, gainmap_max_ratio: max_ratio, _reservation: None,
+        };
+        let sdr_img = Decoded {
+            info: HifInfo { width: w, height: h, hlg: 0, primaries: PRIMARIES_BT709, ..Default::default() },
+            pixels: Vec::new(), gainmap_png: Vec::new(), gainmap_max_ratio: 1.0, _reservation: None,
+        };
+        let mut ptr: *const u8 = std::ptr::null();
+        let mut len: usize = 0;
+        let mut ratio: f32 = 0.0;
+        assert_eq!(unsafe { sony_hif_gainmap(&hlg_img, &mut ptr, &mut len, &mut ratio) }, 1);
+        assert!(!ptr.is_null() && len == hlg_img.gainmap_png.len() && ratio == GAINMAP_MAX_RATIO_CAP);
+        assert_eq!(unsafe { sony_hif_gainmap(&sdr_img, &mut ptr, &mut len, &mut ratio) }, 0);
+        assert!(ptr.is_null() && len == 0 && ratio == 1.0);
+        assert_eq!(unsafe { sony_hif_gainmap(std::ptr::null(), &mut ptr, &mut len, &mut ratio) }, -1);
     }
 
     #[test]
     #[ignore = "full-resolution acceptance; run explicitly in release mode"]
     fn decodes_all_three_full_resolution_primaries() {
-        for name in ["hif420.HIF", "hif422.HIF", "hif422hlg.HIF"] {
+        for (name, expect_hlg) in [("hif420.HIF", false), ("hif422.HIF", false), ("hif422hlg.HIF", true)] {
             let bytes=std::fs::read(sample_path(name)).unwrap();
             let image=decode_bytes(&bytes).expect("primary full decode");
             assert_eq!((image.info.width,image.info.height),(9504,6336));
             assert_eq!(image.pixels.len(),9504*6336*6);
             assert!(image.pixels.iter().any(|&v|v != 0));
+            if expect_hlg {
+                assert!(
+                    (GAINMAP_MIN_RATIO_THRESHOLD..=GAINMAP_MAX_RATIO_CAP).contains(&image.gainmap_max_ratio),
+                    "unexpected dynamic max_ratio: {}",
+                    image.gainmap_max_ratio
+                );
+                let gray = verify_gray8_png(&image.gainmap_png, 1188, 792);
+                assert!(gray.iter().any(|&v| v == 0), "HLG gainmap should keep shadows/midtones at 0");
+                assert!(gray.iter().any(|&v| v > 200), "HLG gainmap should normalize real highlights near 255");
+            } else {
+                assert!(image.gainmap_png.is_empty());
+                assert_eq!(image.gainmap_max_ratio, 1.0);
+            }
             assert!(decode_bytes(&bytes).is_err(),"retained image must reserve the sole decode slot");
         }
     }

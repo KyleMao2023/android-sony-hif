@@ -36,7 +36,7 @@ $boundaryObject=Join-Path $build 'zygisk-boundary.o'
 if($LASTEXITCODE -ne 0){throw 'Zygisk boundary build failed'}
 $boundarySymbols=(& (Join-Path $llvm 'bin\llvm-nm.exe') --undefined-only $boundaryObject) -join "`n"
 if($LASTEXITCODE -ne 0 -or $boundarySymbols -match '__cfi_'){throw 'Zygisk boundary must not call CFI runtime'}
-& $clang @common -shared $boundaryObject (Join-Path $native 'router.cpp') (Join-Path $native 'stream.cpp') (Join-Path $native 'decode_queue.cpp') $archive '-llog' '-ldl' '-lm' "-Wl,--version-script=$native\exports.map" '-o' $moduleSo
+& $clang @common -shared $boundaryObject (Join-Path $native 'router.cpp') (Join-Path $native 'stream.cpp') (Join-Path $native 'decode_queue.cpp') (Join-Path $native 'gainmap.cpp') $archive '-llog' '-ldl' '-lm' "-Wl,--version-script=$native\exports.map" '-o' $moduleSo
 if($LASTEXITCODE -ne 0){throw 'Zygisk native build failed'}
 & $clang @common '-fno-sanitize=cfi' '-fno-sanitize-cfi-cross-dso' '-fPIE' '-pie' (Join-Path $native 'probe.cpp') '-ldl' '-o' (Join-Path $build 'heif-probe')
 if($LASTEXITCODE -ne 0){throw 'Android probe build failed'}

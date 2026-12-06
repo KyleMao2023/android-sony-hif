@@ -20,10 +20,14 @@ if(-not(Test-Path -LiteralPath $gpp)){throw 'Set the host g++ path in test.ps1'}
 if($LASTEXITCODE -ne 0){throw 'Stream test compile failed'}
 & (Join-Path $projectRoot 'tests\stream_test.exe')
 if($LASTEXITCODE -ne 0){throw 'Stream tests failed'}
-& $gpp -std=c++17 -pthread -Wall -Wextra -Werror -I (Join-Path $projectRoot 'native') (Join-Path $projectRoot 'native\router.cpp') (Join-Path $projectRoot 'native\stream.cpp') (Join-Path $projectRoot 'native\decode_queue.cpp') (Join-Path $projectRoot 'tests\fallback_test.cpp') -o (Join-Path $projectRoot 'tests\fallback_test.exe')
+& $gpp -std=c++17 -pthread -Wall -Wextra -Werror -I (Join-Path $projectRoot 'native') (Join-Path $projectRoot 'native\router.cpp') (Join-Path $projectRoot 'native\stream.cpp') (Join-Path $projectRoot 'native\decode_queue.cpp') (Join-Path $projectRoot 'native\gainmap.cpp') (Join-Path $projectRoot 'tests\fallback_test.cpp') -o (Join-Path $projectRoot 'tests\fallback_test.exe')
 if($LASTEXITCODE -ne 0){throw 'Fallback test compile failed'}
 & (Join-Path $projectRoot 'tests\fallback_test.exe')
 if($LASTEXITCODE -ne 0){throw 'Fallback tests failed'}
+& $gpp -std=c++17 -pthread -Wall -Wextra -Werror -I (Join-Path $projectRoot 'native') (Join-Path $projectRoot 'native\router.cpp') (Join-Path $projectRoot 'native\stream.cpp') (Join-Path $projectRoot 'native\decode_queue.cpp') (Join-Path $projectRoot 'native\gainmap.cpp') (Join-Path $projectRoot 'tests\gainmap_test.cpp') -o (Join-Path $projectRoot 'tests\gainmap_test.exe')
+if($LASTEXITCODE -ne 0){throw 'Gainmap test compile failed'}
+& (Join-Path $projectRoot 'tests\gainmap_test.exe')
+if($LASTEXITCODE -ne 0){throw 'Gainmap tests failed'}
 & $gpp -std=c++17 -O2 -pthread -Wall -Wextra -Werror -I (Join-Path $projectRoot 'native') (Join-Path $projectRoot 'native\decode_queue.cpp') (Join-Path $projectRoot 'tests\decode_queue_test.cpp') -o (Join-Path $projectRoot 'tests\decode_queue_test.exe')
 if($LASTEXITCODE -ne 0){throw 'Decode queue test compile failed'}
 & (Join-Path $projectRoot 'tests\decode_queue_test.exe')

@@ -51,6 +51,7 @@ HeifDecoder* factory(){return new Original;}
 extern "C" int sony_hif_probe(const uint8_t*,size_t,HifInfo*){return -1;}
 extern "C" void* sony_hif_decode(const uint8_t*,size_t){return nullptr;}
 extern "C" int sony_hif_row(const void*,uint32_t,uint32_t,uint8_t*,size_t){return -1;}
+extern "C" int sony_hif_gainmap(const void*,const uint8_t**,size_t*,float*){return -1;}
 extern "C" void sony_hif_free(void*){}
 extern "C" const char* sony_hif_last_error(){return "unexpected Sony path";}
 
