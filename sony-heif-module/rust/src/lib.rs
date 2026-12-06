@@ -147,27 +147,36 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     Ok(Decoded{info,pixels:image.data,gainmap_png,gainmap_max_ratio,_reservation:Some(reservation)})
 }
 
-struct HlgTables { inverse:Vec<f32>, output:Vec<u16>, srgb_eotf:Vec<f32>, srgb_oetf:Vec<u16> }
+// ITU-R BT.2100 / BT.2408 hue-preserving HLG viewing & Gainmap parameters:
+// gamma=1.15 gives vivid contrast without ACES's dark-toe crush or per-channel hue shift;
+// diffuse white (HLG 0.75, E=0.26496256) maps to 1.12 linear; C1 exponential shoulder above 0.72.
+const HLG_OOTF_GAMMA: f32 = 1.15;
+const HLG_WHITE_TARGET: f32 = 1.12;
+const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
+const HLG_SHOULDER_KNEE: f32 = 0.72;
+const HLG_SHOULDER_HEAD: f32 = 1.0 - HLG_SHOULDER_KNEE;
+
+struct HlgTables { inverse:Vec<f32>, ootf_gain:Vec<f32>, srgb_eotf:Vec<f32>, srgb_oetf:Vec<u16> }
 static HLG_TABLES:OnceLock<HlgTables> = OnceLock::new();
 fn hlg_tables() -> &'static HlgTables {
     HLG_TABLES.get_or_init(|| {
         let mut inverse=Vec::with_capacity(65536);
-        let mut output=Vec::with_capacity(65536);
+        let mut ootf_gain=Vec::with_capacity(65536);
         let mut srgb_eotf=Vec::with_capacity(65536);
         let mut srgb_oetf=Vec::with_capacity(65536);
+        let hdr_scale = HLG_WHITE_TARGET / HLG_DIFFUSE_WHITE_LINEAR.powf(HLG_OOTF_GAMMA);
+        let gamma_m1 = HLG_OOTF_GAMMA - 1.0;
         for i in 0..=65535 {
             let v=i as f32/65535.0;
             inverse.push(if v<=0.5 {v*v/3.0} else {(((v-0.55991073)/0.17883277).exp()+0.28466892)/12.0});
-            // Deliberate SDR viewing curve: exposure 2.4, ACES fitted curve, Display P3 / sRGB OETF.
-            let x=v*2.0*2.4;
-            let linear=((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)).clamp(0.0,1.0);
-            let s=if linear<=0.0031308 {12.92*linear} else {1.055*linear.powf(1.0/2.4)-0.055};
-            output.push((s.clamp(0.0,1.0)*65535.0+0.5) as u16);
+            // Indexed by sqrt(y2020) for fine precision in deep shadows without per-pixel powf().
+            let y = v * v;
+            ootf_gain.push(if y > 0.0 { y.powf(gamma_m1) * hdr_scale } else { 0.0 });
             srgb_eotf.push(if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)});
             let o=if v<=0.0031308 {12.92*v} else {1.055*v.powf(1.0/2.4)-0.055};
             srgb_oetf.push((o.clamp(0.0,1.0)*65535.0+0.5) as u16);
         }
-        HlgTables{inverse,output,srgb_eotf,srgb_oetf}
+        HlgTables{inverse,ootf_gain,srgb_eotf,srgb_oetf}
     })
 }
 
@@ -181,17 +190,30 @@ fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
     ]
 }
 
+// Ratio-preserving BT.2100 HLG -> Display P3 linear SDR + exact scalar Gainmap ratio.
+// Because all three channels share the same scale factor (compressed / m), warm highlights
+// retain exact hue and single-channel grayscale Ultra HDR Gainmaps reconstruct true HDR color.
 #[inline]
-fn aces_linear(v:f32) -> f32 {
-    let x=v.clamp(0.0,2.0)*2.4;
-    ((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)).clamp(0.0,1.0)
+fn hlg_linear_to_p3_sdr_and_ratio(t:&HlgTables, r:f32, g:f32, b:f32) -> ([f32;3], f32) {
+    let y2020=(0.2627*r+0.6780*g+0.0593*b).clamp(0.0,1.0);
+    let ootf=t.ootf_gain[(y2020.sqrt()*65535.0+0.5) as usize];
+    let p3=bt2020_to_p3(r,g,b);
+    let hdr=[(p3[0]*ootf).max(0.0),(p3[1]*ootf).max(0.0),(p3[2]*ootf).max(0.0)];
+    let m=hdr[0].max(hdr[1]).max(hdr[2]);
+    if m<=HLG_SHOULDER_KNEE || m<=1e-7 {
+        (hdr, 1.0)
+    } else {
+        let compressed=HLG_SHOULDER_KNEE+HLG_SHOULDER_HEAD*(1.0-(-(m-HLG_SHOULDER_KNEE)/HLG_SHOULDER_HEAD).exp());
+        let scale=compressed/m;
+        ([hdr[0]*scale, hdr[1]*scale, hdr[2]*scale], (m/compressed).clamp(1.0,GAINMAP_MAX_RATIO_CAP))
+    }
 }
 
 pub fn hlg_to_sdr(rgb:[u16;3]) -> [u16;3] {
     let t=hlg_tables();
     let [r,g,b]=rgb.map(|v|t.inverse[v as usize]);
-    let linear=bt2020_to_p3(r,g,b);
-    linear.map(|v|t.output[(v.clamp(0.0,2.0)*32767.5+0.5) as usize])
+    let (sdr,_)=hlg_linear_to_p3_sdr_and_ratio(t,r,g,b);
+    sdr.map(|v|t.srgb_oetf[(v.clamp(0.0,1.0)*65535.0+0.5) as usize])
 }
 
 pub fn bt2020_sdr_to_p3(rgb:[u16;3]) -> [u16;3] {
@@ -201,29 +223,9 @@ pub fn bt2020_sdr_to_p3(rgb:[u16;3]) -> [u16;3] {
     linear.map(|v|t.srgb_oetf[(v.clamp(0.0,1.0)*65535.0+0.5) as usize])
 }
 
-// Mobile ambient HLG linear scale: maps BT.2408 diffuse white (HLG 0.75, E=0.26496256)
-// to 1.15x linear SDR white without dark-room OOTF (gamma=1.2) midtone crushing.
-const HLG_MOBILE_HDR_SCALE: f32 = 4.34;
-
 pub fn hlg_gain_ratio_from_linear_bt2020(r:f32, g:f32, b:f32) -> f32 {
-    let y_s=(0.2627*r+0.6780*g+0.0593*b).max(0.0);
-    let max_hdr=r.max(g).max(b).max(0.0);
-    let e_eff=0.7*y_s+0.3*max_hdr;
-    let [pr,pg,pb]=bt2020_to_p3(r,g,b);
-    let sr=aces_linear(pr);
-    let sg=aces_linear(pg);
-    let sb=aces_linear(pb);
-    let l_sdr=0.2289746*sr+0.6917385*sg+0.0792869*sb;
-    let s_eff=0.7*l_sdr+0.3*sr.max(sg).max(sb);
-    // Keep shadows and normal midtones (s_eff <= 0.25) strictly at 1.0x SDR,
-    // then smoothly release ACES highlight compression across upper midtones and highlights.
-    if s_eff<=0.25 { return 1.0; }
-    let l_hdr=e_eff*HLG_MOBILE_HDR_SCALE;
-    if l_hdr<=s_eff { return 1.0; }
-    let t=((s_eff-0.25)/(0.55-0.25)).clamp(0.0,1.0);
-    let w=t*t*(3.0-2.0*t);
-    let raw_ratio=(l_hdr/s_eff).max(1.0);
-    (1.0+w*(raw_ratio-1.0)).clamp(1.0,GAINMAP_MAX_RATIO_CAP)
+    let t=hlg_tables();
+    hlg_linear_to_p3_sdr_and_ratio(t,r,g,b).1
 }
 
 pub fn encode_gain_ratio_u8(ratio:f32, max_ratio:f32) -> u8 {
@@ -672,13 +674,24 @@ mod tests {
     }
 
     #[test]
-    fn hlg_p3_viewing_transform_is_finite_neutral_monotonic_and_wider_gamut() {
+    fn hlg_p3_viewing_transform_is_finite_neutral_monotonic_and_preserves_warm_hue() {
         assert_eq!(hlg_to_sdr([0;3]),[0;3]);
         let mid=hlg_to_sdr([32768;3]);
-        assert!((38000..39000).contains(&mid[0]),"HLG 0.5 through Display P3 viewing curve: {mid:?}");
+        assert!((37500..39000).contains(&mid[0]),"HLG 0.5 through Display P3 BT.2100 curve: {mid:?}");
         assert!(mid.iter().max().unwrap()-mid.iter().min().unwrap() < 4, "neutral gray drift: {mid:?}");
         let mut previous=0;
         for v in (0..=65535).step_by(1024) { let out=hlg_to_sdr([v;3]); assert!(out[0]>=previous); previous=out[0]; }
+        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]): verify exact R:G linear hue ratio
+        // is preserved across shoulder compression (no per-channel ACES shift toward pale yellow).
+        let t = hlg_tables();
+        let sunset_hlg = [50115u16, 42148, 28013];
+        let lin2020 = sunset_hlg.map(|v| t.inverse[v as usize]);
+        let p3_raw = bt2020_to_p3(lin2020[0], lin2020[1], lin2020[2]);
+        let (p3_sdr, ratio) = hlg_linear_to_p3_sdr_and_ratio(t, lin2020[0], lin2020[1], lin2020[2]);
+        let expected_rg = p3_raw[0] / p3_raw[1];
+        let actual_rg = p3_sdr[0] / p3_sdr[1];
+        assert!((actual_rg - expected_rg).abs() < 1e-4, "warm sunset R/G shifted: {expected_rg} -> {actual_rg}");
+        assert!(ratio > 1.3 && ratio < 2.2, "sunset highlight should have HDR ratio > 1.3, got {ratio}");
         // Pure saturated BT.2020 green in Display P3 must preserve green dominance with less clipping than sRGB.
         let green = hlg_to_sdr([0, 49152, 0]);
         assert!(green[1] > 40000 && green[0] == 0 && green[2] == 0);
@@ -706,16 +719,16 @@ mod tests {
         let (png, max_ratio) = build_hlg_gainmap_png(w, h, &pixels);
         assert_eq!(max_ratio, GAINMAP_MAX_RATIO_CAP);
         let gray = verify_gray8_png(&png, w, h);
-        // Shadows and dark midtones stay at 0; peak white hits 255; monotonic across ramp.
+        // Shadows and midtones below shoulder knee stay at 0; peak white hits 255; monotonic across ramp.
         assert_eq!(gray[0], 0);
-        assert_eq!(gray[6], 0); // v = 0.40
-        assert!(gray[12] > 100, "HLG 0.80 highlight must have strong gainmap weight: {}", gray[12]);
+        assert_eq!(gray[8], 0); // v = 0.53
+        assert!(gray[12] > 60, "HLG 0.80 highlight must have strong gainmap weight: {}", gray[12]);
         assert_eq!(gray[15], 255);
         for x in 1..w as usize {
             assert!(gray[x] >= gray[x - 1], "gainmap must be monotonic: {:?}", &gray[..w as usize]);
         }
 
-        // 2. Moderate-highlight image (peak HLG = 0.80) gets dynamic maxRatio (~1.96, < 2.5)
+        // 2. Moderate-highlight image (peak HLG = 0.80) gets dynamic maxRatio (~1.53, < 2.0)
         //    AND still normalizes its brightest pixel to g8 = 255 (full 8-bit precision).
         let mut mod_pixels = Vec::with_capacity((w * h * 6) as usize);
         for _y in 0..h {
@@ -726,7 +739,7 @@ mod tests {
         }
         let (mod_png, mod_ratio) = build_hlg_gainmap_png(w, h, &mod_pixels);
         assert!(
-            mod_ratio > 1.7 && mod_ratio < 2.4,
+            mod_ratio > 1.35 && mod_ratio < 2.0,
             "moderate highlight photo should report dynamic maxRatio, got {mod_ratio}"
         );
         let mod_gray = verify_gray8_png(&mod_png, w, h);

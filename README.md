@@ -15,12 +15,12 @@ Enable **Sony Creators' App Wi-Fi HEIF transfer** and **system-level Sony `.HIF`
 
 | Component | Type | What It Does | Docs |
 | --- | --- | --- | --- |
-| **Sony HEIF Entry** (`0.1.5`) | Zygisk Module | Hooks `libhwui.so` `createHeifDecoder()` in Gallery, WeChat, and Creators' App; software-decodes Sony `heix + SHIF` `.HIF` (10-bit 4:2:0 / 4:2:2 / 4:2:2 HLG) and delegates standard phone HEIC back to the system decoder. | [English](sony-heif-module/README.md) · [中文](sony-heif-module/README.zh-CN.md) |
+| **Sony HEIF Entry** (`0.2.3`) | Zygisk Module | Hooks `libhwui.so` `createHeifDecoder()` (plus optional Android 14+ `SkAndroidCodec::getGainmapAndroidCodec`) in Gallery, WeChat, and Creators' App; software-decodes Sony `heix + SHIF` `.HIF` (10-bit 4:2:0 / 4:2:2 / 4:2:2 HLG) with Display P3 ICC, hue-preserving BT.2100 tone mapping, and Ultra HDR Gainmap (including `BitmapRegionDecoder` zoom tiles), delegating standard phone HEIC back to the system decoder. | [English](sony-heif-module/README.md) · [中文](sony-heif-module/README.zh-CN.md) |
 | **Creators HEIF Wi-Fi** (`0.1.0`) | LSPosed Module | Unlocks manual Wi-Fi HEIF selection and original-file transfer in Sony Creators' App `3.5.0` without altering global settings. | [English](creators-heif-lsposed/README.md) · [中文](creators-heif-lsposed/README.zh-CN.md) |
 
 ## Quick Start (Prebuilt Releases)
 
-1. Flash `sony-heif-entry-0.1.5-arm64.zip` in Magisk or KernelSU (Zygisk enabled).
+1. Flash `sony-heif-entry-0.2.3-arm64.zip` in Magisk or KernelSU (Zygisk enabled).
 2. Install `creators-heif-wifi-0.1.0.apk`, enable **Creators HEIF Wi-Fi** in LSPosed, and set its scope exclusively to **Creators' App (`jp.co.sony.ips.portalapp`)**.
 3. Reboot or force-stop and relaunch Gallery, WeChat, and Creators' App so the new processes load the modules.
 4. Connect your Sony camera via Creators' App Wi-Fi, browse photos manually, and download `.HIF` files as original files. You can now view and share them directly in Gallery and WeChat.

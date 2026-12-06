@@ -15,12 +15,12 @@
 
 | 模块 | 类型 | 功能说明 | 说明文档 |
 | --- | --- | --- | --- |
-| **Sony HEIF Entry**（`0.1.5`） | Zygisk 模块 | 在相册、微信、Creators' App 主进程中接管 `libhwui.so` 的 `createHeifDecoder()`；对 Sony `heix + SHIF` `.HIF`（10-bit 4:2:0 / 4:2:2 / 4:2:2 HLG）进行软件解码，普通手机 HEIF/HEIC 交回原系统解码。 | [English](sony-heif-module/README.md) · [中文](sony-heif-module/README.zh-CN.md) |
+| **Sony HEIF Entry**（`0.2.3`） | Zygisk 模块 | 在相册、微信、Creators' App 主进程中接管 `libhwui.so` 的 `createHeifDecoder()`（并在 Android 14+ 可选接管 `SkAndroidCodec::getGainmapAndroidCodec`）；对 Sony `heix + SHIF` `.HIF`（10-bit 4:2:0 / 4:2:2 / 4:2:2 HLG）进行软件解码，输出 Display P3 广色域与保色相 BT.2100 色调映射，并为 HLG 动态生成 Ultra HDR Gainmap（支持放大分块），普通手机 HEIF/HEIC 交回原系统解码。 | [English](sony-heif-module/README.md) · [中文](sony-heif-module/README.zh-CN.md) |
 | **Creators HEIF Wi-Fi**（`0.1.0`） | LSPosed 模块 | 解除 Sony Creators' App `3.5.0` 通过 Wi-Fi 手动浏览/导入相机 `.HIF` 原图的格式限制，不影响全局传输设置与其他格式。 | [English](creators-heif-lsposed/README.md) · [中文](creators-heif-lsposed/README.zh-CN.md) |
 
 ## 快速安装（使用 Release 预编译包）
 
-1. 在 Magisk 或 KernelSU（需开启 Zygisk）中刷入 `sony-heif-entry-0.1.5-arm64.zip`。
+1. 在 Magisk 或 KernelSU（需开启 Zygisk）中刷入 `sony-heif-entry-0.2.3-arm64.zip`。
 2. 安装 `creators-heif-wifi-0.1.0.apk`，在 LSPosed 中启用 **Creators HEIF Wi-Fi**，并将作用域仅勾选 **Creators' App (`jp.co.sony.ips.portalapp`)**。
 3. 重启或强行停止并重新打开相册、微信及 Creators' App。
 4. 在 Creators' App 中通过 Wi-Fi 手动浏览相机照片并导入 `.HIF` 原图，随后即可在系统相册、微信等应用中直接预览与发送。
