@@ -55,7 +55,7 @@ public class HookContractTest {
         check(usb.originalCalls==1&&usb.skipped==1&&usb.started==0,"USB original rejection retained");
         PtpPullItem jpeg=new PtpPullItem();jpeg.format=EnumFileFormat.JPEG;Copy.CopyContentRunnable ordinary=new Copy.CopyContentRunnable(jpeg);runtime.invoke(prepare,ordinary);
         check(ordinary.originalCalls==1&&ordinary.started==1,"JPEG original workflow retained");
-        Constructor<?> ctor=MtpObjectDownloader.class.getConstructors()[0];
+        Constructor<?> ctor=MtpObjectDownloader.class.getDeclaredConstructor(ICameraItem.class,String.class,AtomicBoolean.class,EnumTransferImageSize.class,boolean.class,MtpObjectDownloader.IDownloadObjectCallback.class);
         EnumTransferImageSize global=EnumTransferImageSize.TwoMegaPixels;
         MtpObjectDownloader downloaded=(MtpObjectDownloader)runtime.invoke(ctor,null,heif,"unused",new AtomicBoolean(),global,true,new Copy.MtpObjectDownloaderCallback());
         check(downloaded.transferSize==global&&global==EnumTransferImageSize.TwoMegaPixels,"constructor outside transfer scope remains unchanged");
@@ -76,6 +76,27 @@ public class HookContractTest {
         };
         try{CreatorsHooks.install(missing,mismatch);throw new AssertionError("missing contract must fail");}
         catch(ClassNotFoundException expected){check(mismatch.attempts==0,"shape mismatch before any registration");}
-        System.out.println("host reflection/hook contracts passed (not ART integration)");
+        // Verify 3.5.0 legacy callback fallback when 3.6.0 IDownloadObjectCallback is absent.
+        RuntimeBoundary legacy350=new RuntimeBoundary();
+        ClassLoader only350=new ClassLoader(HookContractTest.class.getClassLoader()){
+            protected Class<?> loadClass(String name,boolean resolve)throws ClassNotFoundException{
+                if(name.endsWith("MtpObjectDownloader$IDownloadObjectCallback"))throw new ClassNotFoundException(name);
+                return super.loadClass(name,resolve);
+            }
+        };
+        List<AutoCloseable> legacyHandles=CreatorsHooks.install(only350,legacy350);
+        check(legacyHandles.size()==7,"legacy 3.5.0 callback signature must still install all 7 hooks");
+        for(AutoCloseable handle:legacyHandles)handle.close();
+        // Verify failure before any hook registration if neither downloader callback exists.
+        RuntimeBoundary noCallback=new RuntimeBoundary();
+        ClassLoader neitherCallback=new ClassLoader(HookContractTest.class.getClassLoader()){
+            protected Class<?> loadClass(String name,boolean resolve)throws ClassNotFoundException{
+                if(name.endsWith("MtpObjectDownloader$IDownloadObjectCallback")||name.endsWith("Copy$MtpObjectDownloaderCallback"))throw new ClassNotFoundException(name);
+                return super.loadClass(name,resolve);
+            }
+        };
+        try{CreatorsHooks.install(neitherCallback,noCallback);throw new AssertionError("missing downloader callback must fail");}
+        catch(ClassNotFoundException expected){check(noCallback.attempts==0,"callback mismatch before any registration");}
+        System.out.println("host reflection/hook contracts passed (3.5.0 + 3.6.0, not ART integration)");
     }
 }

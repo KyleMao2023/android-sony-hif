@@ -131,18 +131,33 @@ final class CreatorsHooks {
             if(original.getType()!=size||!Modifier.isStatic(original.getModifiers()))throw new NoSuchFieldException("incompatible Original enum");
             originalSize=original.get(null);
             if(!(originalSize instanceof Enum)||!"Original".equals(((Enum<?>)originalSize).name()))throw new NoSuchFieldException("missing Original enum");
-            downloader=type(loader,"mtp.browse.MtpObjectDownloader").getDeclaredConstructor(item,String.class,AtomicBoolean.class,size,boolean.class,type(loader,"mtp.Copy$MtpObjectDownloaderCallback"));
-            downloader.setAccessible(true);
+            downloader=resolveDownloaderConstructor(loader,item,size);
             Class<?> download=type(loader,"mtp.Copy$CopyContentRunnable$$ExternalSyntheticLambda0");
             downloadRun=method(download,"run",void.class);
             downloadOwner=download.getDeclaredField("f$0");downloadOwner.setAccessible(true);
             if(downloadOwner.getType()!=copy||Modifier.isStatic(downloadOwner.getModifiers()))throw new NoSuchFieldException("incompatible download owner");
             readSize=staticMethod(size,"readImageSize",size);
             readSimpleSize=staticMethod(size,"readImageSizeSimpleDifference",size);
-            // Both exact PTP classes return false here in 3.5.0, so the
+            // Both exact PTP classes return false here in 3.5.0/3.6.0, so the
             // non-size-selectable branch already chooses Original without a hook.
             method(pull,"shouldDownloadScn",boolean.class);
             method(file,"shouldDownloadScn",boolean.class);
+        }
+        static Constructor<?> resolveDownloaderConstructor(ClassLoader loader,Class<?> item,Class<?> size)throws ReflectiveOperationException {
+            Class<?> downloaderClass=type(loader,"mtp.browse.MtpObjectDownloader");
+            String[] callbackTypes={
+                "mtp.browse.MtpObjectDownloader$IDownloadObjectCallback",
+                "mtp.Copy$MtpObjectDownloaderCallback"
+            };
+            ReflectiveOperationException lastFailure=null;
+            for(String callbackName:callbackTypes){
+                try{
+                    Constructor<?> ctor=downloaderClass.getDeclaredConstructor(item,String.class,AtomicBoolean.class,size,boolean.class,type(loader,callbackName));
+                    ctor.setAccessible(true);
+                    return ctor;
+                }catch(ReflectiveOperationException e){lastFailure=e;}
+            }
+            throw lastFailure;
         }
         boolean eligible(Object item)throws ReflectiveOperationException {
             if(item==null||!HookPolicy.allowHeif(item.getClass().getName(),"HEIF"))return false;

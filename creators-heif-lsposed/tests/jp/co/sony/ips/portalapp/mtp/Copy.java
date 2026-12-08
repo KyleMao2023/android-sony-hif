@@ -1,9 +1,10 @@
 package jp.co.sony.ips.portalapp.mtp;
 import jp.co.sony.ips.portalapp.transfer.*;
 import android.graphics.drawable.BitmapDrawable;
+import jp.co.sony.ips.portalapp.mtp.browse.MtpObjectDownloader;
 // Authored behavioral fixtures based on the observed public contracts, not Sony source.
 public class Copy {
-    public static class MtpObjectDownloaderCallback {}
+    public static class MtpObjectDownloaderCallback implements MtpObjectDownloader.IDownloadObjectCallback {}
     public static class CopyContentRunnable {
         public final ICameraItem content;
         public int originalCalls,started,skipped;

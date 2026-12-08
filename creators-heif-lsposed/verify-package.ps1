@@ -1,7 +1,7 @@
 param([string]$AndroidSdk='D:\Code\Android')
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
-$apk=Join-Path $root 'dist\creators-heif-wifi-0.1.0.apk'
+$apk=Join-Path $root 'dist\creators-heif-wifi-0.2.0.apk'
 $java=Join-Path $AndroidSdk 'jdk-17.0.20.1+1\bin\java.exe'
 $bt=Join-Path $AndroidSdk 'build-tools\34.0.0'
 $signature=& $java -jar "$bt/lib/apksigner.jar" verify --verbose --print-certs $apk

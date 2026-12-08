@@ -15,7 +15,8 @@ public class OriginalTransferTest {
                 // Real caller retains a local size BEFORE constructing callback and downloader.
                 EnumTransferImageSize saved=(EnumTransferImageSize)runtime.invoke(EnumTransferImageSize.class.getDeclaredMethod(simple?"readImageSizeSimpleDifference":"readImageSize"),null);
                 callbackSize=saved;
-                MtpObjectDownloader downloader=(MtpObjectDownloader)runtime.invoke(MtpObjectDownloader.class.getConstructors()[0],null,item,"unused",new AtomicBoolean(),saved,true,new Copy.MtpObjectDownloaderCallback());
+                Constructor<?> ctor=MtpObjectDownloader.class.getDeclaredConstructor(jp.co.sony.ips.portalapp.transfer.ICameraItem.class,String.class,AtomicBoolean.class,EnumTransferImageSize.class,boolean.class,MtpObjectDownloader.IDownloadObjectCallback.class);
+                MtpObjectDownloader downloader=(MtpObjectDownloader)runtime.invoke(ctor,null,item,"unused",new AtomicBoolean(),saved,true,new Copy.MtpObjectDownloaderCallback());
                 downloaderSize=downloader.transferSize;
                 if(fail)throw new IllegalStateException("continuation exception");
                 if(saved==EnumTransferImageSize.Original)fileRequests++;else previewRequests++;

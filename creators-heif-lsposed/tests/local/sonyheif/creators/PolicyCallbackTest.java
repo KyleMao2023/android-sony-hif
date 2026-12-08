@@ -11,11 +11,12 @@ public final class PolicyCallbackTest {
     static void check(boolean value,String message){if(!value)throw new AssertionError(message);}
     public static void main(String[] args) throws Throwable {
         if(args.length==0||!args[0].equals("callback")){
-            check(HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","3.5.0",350607302L),"verified main process must be enabled");
-            check(!HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp:remote","3.5.0",350607302L),"subprocess must stay disabled");
-            check(!HookPolicy.applies("other","jp.co.sony.ips.portalapp","3.5.0",350607302L),"other package must stay disabled");
-            check(!HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","3.5.1",350607302L),"version name mismatch");
-            check(!HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","3.5.0",350607303L),"version code mismatch");
+            check(HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","3.5.0",350607302L),"verified 3.5.0 main process must be enabled");
+            check(HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","3.6.0",360610200L),"verified 3.6.0 main process must be enabled");
+            check(HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp","99.0.0",999999999L),"future versions rely on reflection contract checks");
+            check(!HookPolicy.applies("jp.co.sony.ips.portalapp","jp.co.sony.ips.portalapp:remote","3.6.0",360610200L),"subprocess must stay disabled");
+            check(!HookPolicy.applies("other","jp.co.sony.ips.portalapp","3.6.0",360610200L),"other package must stay disabled");
+            check(!HookPolicy.applies("jp.co.sony.ips.portalapp","other","3.6.0",360610200L),"other process must stay disabled");
             check(!HookPolicy.applies(null,null,null,0),"null metadata");
             for(String cls:new String[]{"jp.co.sony.ips.portalapp.transfer.ptp.PtpPullItem","jp.co.sony.ips.portalapp.transfer.ptp.PtpPullFileToTransfer"}){
                 check(HookPolicy.allowHeif(cls,"HEIF"),"manual PTP HEIF allowed");
@@ -23,7 +24,7 @@ public final class PolicyCallbackTest {
             }
             for(String cls:new String[]{"jp.co.sony.ips.portalapp.transfer.ptp.PtpPushItem","jp.co.sony.ips.portalapp.transfer.ptp.PtpSimpleDifferencePullItem","jp.co.sony.ips.portalapp.mtp.mtpobject.MtpItem",null})
                 check(!HookPolicy.allowHeif(cls,"HEIF"),"push, auto and USB untouched");
-            System.out.println("exact process/version and PTP-format policy passed");
+            System.out.println("main-process and PTP-format policy passed");
         }
         AtomicInteger delivered=new AtomicInteger();
         Callback original=new Callback(){

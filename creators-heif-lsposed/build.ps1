@@ -19,7 +19,7 @@ $sources=@(Get-ChildItem (Join-Path $root 'src') -Recurse -Filter *.java)
 & $jar cf "$work/program.jar" -C "$work/classes" .;Require-Exit 'Archive module classes'
 & $java -cp $d8 com.android.tools.r8.D8 --release --min-api 33 --lib $androidJar --classpath "$work/api.jar" --output "$work/dex" "$work/program.jar";Require-Exit 'D8 module'
 & "$bt/aapt2.exe" compile --dir (Join-Path $root 'res') -o "$work/resources.zip";Require-Exit 'Compile resources'
-& "$bt/aapt2.exe" link -I $androidJar --manifest (Join-Path $root 'AndroidManifest.xml') --min-sdk-version 33 --target-sdk-version 34 --version-code 1 --version-name '0.1.0' -A (Join-Path $root 'assets') -o "$work/unaligned.apk" "$work/resources.zip";Require-Exit 'Link resources'
+& "$bt/aapt2.exe" link -I $androidJar --manifest (Join-Path $root 'AndroidManifest.xml') --min-sdk-version 33 --target-sdk-version 34 --version-code 2 --version-name '0.2.0' -A (Join-Path $root 'assets') -o "$work/unaligned.apk" "$work/resources.zip";Require-Exit 'Link resources'
 Add-Type -AssemblyName System.IO.Compression
 $archive=[IO.Compression.ZipFile]::Open("$work/unaligned.apk",[IO.Compression.ZipArchiveMode]::Update)
 try{
@@ -42,7 +42,7 @@ $key=Join-Path $build 'local-signing.jks'
 if(-not(Test-Path -LiteralPath $key)){
     & "$jdk/keytool.exe" -genkeypair -noprompt -storetype PKCS12 -keystore $key -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=Local Creators HEIF module';Require-Exit 'Local test signing key'
 }
-$apk=Join-Path $dist 'creators-heif-wifi-0.1.0.apk'
+$apk=Join-Path $dist 'creators-heif-wifi-0.2.0.apk'
 & $java -jar "$bt/lib/apksigner.jar" sign --ks $key --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --v1-signing-enabled false --out $apk "$work/aligned.apk";Require-Exit 'APK signing'
 
 # A non-installable probe JAR may include the API test declarations. The

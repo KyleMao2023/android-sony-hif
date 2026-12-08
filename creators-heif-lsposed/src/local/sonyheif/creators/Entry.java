@@ -29,7 +29,8 @@ public final class Entry implements IXposedHookLoadPackage {
                                 XposedBridge.log("CreatorsHeif: disabled for unsupported app version");return;
                             }
                             installed=CreatorsHooks.install(loaded.classLoader);
-                            XposedBridge.log("CreatorsHeif: installed "+installed.size()+" hooks for 3.5.0 manual Wi-Fi HEIF");
+                            String versionLabel=info.versionName!=null?info.versionName:"unknown";
+                            XposedBridge.log("CreatorsHeif: installed "+installed.size()+" hooks for "+versionLabel+" manual Wi-Fi HEIF");
                         });
                     }catch(Throwable e){CreatorsHooks.log("disabled after initialization failure",e);}
                 }

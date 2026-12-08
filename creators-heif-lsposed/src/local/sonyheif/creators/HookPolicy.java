@@ -6,7 +6,7 @@ public final class HookPolicy {
     private HookPolicy(){}
     public static boolean targetProcess(String pkg,String process){return PACKAGE.equals(pkg)&&PACKAGE.equals(process);}
     public static boolean applies(String pkg,String process,String version,long code){
-        return targetProcess(pkg,process)&&"3.5.0".equals(version)&&code==350607302L;
+        return targetProcess(pkg,process);
     }
     public static boolean allowHeif(String concreteClass,String format){
         return "HEIF".equals(format)&&((PTP+"PtpPullItem").equals(concreteClass)||(PTP+"PtpPullFileToTransfer").equals(concreteClass));
