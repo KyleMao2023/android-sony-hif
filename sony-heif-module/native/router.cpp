@@ -23,7 +23,7 @@ namespace {
 constexpr size_t kMaxInput=128u*1024u*1024u;
 class Router final:public HeifDecoder {
 public:
-    explicit Router(HeifFactory original):original_(original?original():nullptr){}
+    explicit Router(HeifFactory original):originalFactory_(original){}
     ~Router()override{
         if(alive_)alive_->store(false,std::memory_order_release);
         sony_heif::clearPendingGainmapForCurrentThread(this);
@@ -44,30 +44,47 @@ public:
         releasePixels();encoded_.reset();sony_=false;delegated_=false;initialized_=false;row_=0;decoded_=false;
         if(!stream)return false;
         try{
-            auto input=std::make_unique<ReplayStream>(stream);
-            if(!isSonyHeifHeader(input->header().data(),input->header().size())){
+            ReplayStream input(stream);
+            if(!isSonyHeifHeader(input.header().data(),input.header().size())){
                 delegated_=true;
+                if(!original_&&originalFactory_)original_.reset(originalFactory_());
                 if(!original_)return false;
-                auto platformInput=input->takeOriginalFromStart();
+                auto platformInput=input.takeOriginalFromStart();
                 if(!platformInput){HLOG("platform fallback failed: original stream cannot reset");return false;}
                 original_->setOutputColor(format_);
                 HLOG("platform fallback using original stream");
                 return original_->init(platformInput.release(),frame);
             }
             sony_=true;
-            if(input->hasLength()&&input->getLength()>kMaxInput){HLOG("input exceeds 128 MiB");return false;}
             std::vector<uint8_t> encoded;
-            std::array<uint8_t,65536> chunk{};
+            size_t expectedLen=0;
+            if(input.hasLength()){
+                expectedLen=input.getLength();
+                if(expectedLen>kMaxInput){HLOG("input exceeds 128 MiB");return false;}
+                if(expectedLen>0)encoded.reserve(expectedLen);
+            }
+            constexpr size_t kLargeChunk=256u*1024u;
             for(;;){
-                size_t n=input->read(chunk.data(),chunk.size());
-                if(!n)break;
-                if(n>chunk.size() || n>kMaxInput-encoded.size())return false;
-                encoded.insert(encoded.end(),chunk.begin(),chunk.begin()+n);
+                const size_t pos=encoded.size();
+                if(pos>=kMaxInput){
+                    uint8_t extra=0;
+                    if(input.read(&extra,1)!=0)return false;
+                    break;
+                }
+                const size_t step=expectedLen>pos?expectedLen-pos:(pos>=65536u?kLargeChunk:65536u);
+                const size_t want=std::min(step,kMaxInput-pos);
+                encoded.resize(pos+want);
+                const size_t n=input.read(encoded.data()+pos,want);
+                if(n>want)return false;
+                encoded.resize(pos+n);
+                if(n==0)break;
             }
             if(sony_hif_probe(encoded.data(),encoded.size(),&info_)!=0){HLOG("probe failed: %s",sony_hif_last_error());return false;}
             encoded_=std::make_shared<const std::vector<uint8_t>>(std::move(encoded));
             initialized_=true;
             if(info_.hlg!=0){
+                if(!alive_)alive_=std::make_shared<std::atomic<bool>>(true);
+                if(!gainmapConsumed_)gainmapConsumed_=std::make_shared<std::atomic<bool>>(false);
                 cacheKey_=sony_heif::computeGainmapCacheKey(encoded_);
                 sony_heif::registerPendingInitForCurrentThread(this,alive_,gainmapConsumed_,cacheKey_,encoded_);
             }
@@ -95,7 +112,7 @@ public:
                 // Queuing on the app's main thread must not create a long ANR wait.
                 if(gettid()==getpid())timeout=std::chrono::milliseconds(250);
 #endif
-                auto result=processDecodeQueue().acquire(encoded_,timeout);
+                auto result=processDecodeQueue().acquire(encoded_,timeout,cacheKey_.hash);
                 if(!result.image){HLOG("decode failed: %s (elapsed=%llu ms)",result.error.data(),static_cast<unsigned long long>(result.elapsedMs));return false;}
                 pixels_=std::move(result.image);
                 HLOG("%s decode %ux%u elapsed=%llu ms",result.reused?"shared":"new",info_.width,info_.height,
@@ -177,9 +194,10 @@ private:
         }
     }
     void releasePixels(){pixels_.reset();}
+    HeifFactory originalFactory_=nullptr;
     std::unique_ptr<HeifDecoder> original_;
-    std::shared_ptr<std::atomic<bool>> alive_=std::make_shared<std::atomic<bool>>(true);
-    std::shared_ptr<std::atomic<bool>> gainmapConsumed_=std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> alive_;
+    std::shared_ptr<std::atomic<bool>> gainmapConsumed_;
     sony_heif::GainmapCacheKey cacheKey_{};
     std::shared_ptr<const sony_heif::GainmapPayload> gainmap_;
     EncodedImage encoded_;

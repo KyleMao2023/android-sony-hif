@@ -18,13 +18,13 @@ ReplayStream::ReplayStream(HeifStream* source):source_(source){
     if(!source_)return;
     size_t got=0;
     auto readPrefix=[&](size_t target){
-        prefix_.resize(target);
+        if(target>prefix_.size())return false;
         while(got<target){
             size_t n=source_->read(prefix_.data()+got,target-got);
             if(!n || n>target-got)break;
             got+=n;
         }
-        prefix_.resize(got);sourcePosition_=got;
+        prefixLen_=got;sourcePosition_=got;
         return got==target;
     };
     // BitmapFactory's InputStream adapter can only rewind within a small
@@ -46,8 +46,8 @@ std::unique_ptr<HeifStream> ReplayStream::takeOriginalFromStart(){
 size_t ReplayStream::read(void* buffer,size_t size){
     if(!source_)return 0;
     size_t copied=0;
-    if(position_<prefix_.size()){
-        copied=std::min(size,prefix_.size()-position_);
+    if(position_<prefixLen_){
+        copied=std::min(size,prefixLen_-position_);
         if(buffer)std::memcpy(buffer,prefix_.data()+position_,copied);
         position_+=copied;
     }
@@ -70,7 +70,7 @@ size_t ReplayStream::read(void* buffer,size_t size){
 bool ReplayStream::rewind(){return seek(0);}
 bool ReplayStream::seek(size_t offset){
     if(!source_)return false;
-    if(offset<=prefix_.size() && sourcePosition_<=prefix_.size()){position_=offset;return true;}
+    if(offset<=prefixLen_ && sourcePosition_<=prefixLen_){position_=offset;return true;}
     if(source_->seek(offset) || (offset==0&&source_->rewind())){
         position_=sourcePosition_=offset;return true;
     }

@@ -4,7 +4,7 @@
 
 独立 LSPosed 模块：在保留 Sony 官方 APK、签名、账号数据与相机固件的前提下，为 **Sony Creators' App `3.5.0`**（`jp.co.sony.ips.portalapp`，`versionCode 350607302`）主进程解锁**通过 Wi-Fi 手动浏览并导入 `.HIF` 原图**。
 
-建议搭配 [Sony HEIF Entry](../sony-heif-module/README.zh-CN.md)（推荐 `0.2.3`）使用，以便导入后的 `.HIF` 在 Creators' App 预览、系统相册与微信中均能正常显色查看。
+建议搭配 [Sony HEIF Entry](../sony-heif-module/README.zh-CN.md)（推荐 `0.3.0`）使用，以便导入后的 `.HIF` 在 Creators' App 预览、系统相册与微信中均能正常显色查看。
 
 ## 测试环境
 
@@ -23,7 +23,7 @@
 
 ## 安装与回退
 
-1. 建议先刷入并启用 **Sony HEIF Entry（`0.2.3` Zygisk 模块）**，确保设备可正常渲染 `.HIF` 缩略图与原图。
+1. 建议先刷入并启用 **Sony HEIF Entry（`0.3.0` Zygisk 模块）**，确保设备可正常渲染 `.HIF` 缩略图与原图。
 2. 安装 `creators-heif-wifi-0.1.0.apk`。
 3. 打开 **LSPosed 管理器**，启用 **Creators HEIF Wi-Fi**，并在作用域中**仅勾选 Creators' App（`jp.co.sony.ips.portalapp`）**。
 4. 强行停止并重新启动 Creators' App，通过 Wi-Fi 连接相机后手动挑图，即可选择 `.HIF` 原图导入手机。

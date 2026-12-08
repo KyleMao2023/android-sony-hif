@@ -1,4 +1,4 @@
-# Sony HEIF Entry（`0.2.3`）
+# Sony HEIF Entry（`0.3.0`）
 
 [English](README.md)
 
@@ -15,15 +15,15 @@
 
 1. **进程内 PLT Hook**：在目标应用主进程中强制接管 `libhwui.so` 的 `createHeifDecoder()`；在 Android 14+（API 34+）且所需 Skia 符号全部解析成功时，额外安装可选的 `SkAndroidCodec::getGainmapAndroidCodec` PLT Hook（低版本或符号缺失时静默降级为 Display P3 SDR）。不改动 `/system` 分区、系统属性、SELinux 规则或应用 APK。
 2. **分级 `ftyp` 探测**：先读取 8 字节 ISO BMFF 盒头，仅在有效 `ftyp`（16–128 字节）范围继续读取至盒尾，判断是否为 Sony `heix + SHIF`。普通手机拍摄的 HEIF/HEIC（24/32 字节头）保留在 `BitmapFactory` `InputStream` 的可回退窗口内，通过 `takeOriginalFromStart()` 将**未经包装的原系统流对象**交回系统解码器。
-3. **Display P3 广色域与保色相 BT.2100 色调映射（`0.2.3`）**：
-   - 通过 Rust（`heic-rs`）解码最高 60MP（`9504×6336`）的索尼主图至 `RGB16`，并根据 `colr/nclx` 区分源色域与传递曲线。
+3. **Display P3 广色域、保色相 BT.2100 色调映射与多核/NEON 加速（`0.2.3`–`0.3.0`）**：
+   - 通过开启 Thin LTO（`codegen-units = 1`）与自适应多核并发（8 核 ARM64 设备上使用 6 线程）的 Rust（`heic-rs`）解码最高 60MP（`9504×6336`）的索尼主图至 `RGB16`，包含无裁剪图块零拷贝交接与色彩转换按线程复用临时缓冲，并根据 `colr/nclx` 区分源色域与传递曲线。
    - 仅当源图为 HLG 或广色域（BT.2020 / Display P3）时，执行 BT.2020→Display P3 线性矩阵转换，并向 `HeifFrameInfo::mIccData` 写入标准 492 字节 ICC v4.3 Display P3 Profile；普通 sRGB `.HIF` 保持 sRGB 原样输出。
-   - 遇到 HLG（`transfer == 18`）时，采用基于 `sqrt(Y)` 查表加速的 **ITU-R BT.2100 / BT.2408 保色相曲线**（`gamma = 1.15`，漫反射白 `0.75 → 1.12` 线性白，高于 `0.72` 按峰值通道 `M = max(R, G, B)` 做 C1 平滑指数肩部压缩，三通道同比例缩放），消除逐通道 ACES 导致的夕阳暖色偏黄与暗部死黑；按上层需求输出 `RGB565`、`RGBA8888`、`BGRA8888` 或 `RGBA1010102`。
-4. **动态 Ultra HDR Gainmap 与 `BitmapRegionDecoder` 放大支持（`0.2.0`–`0.2.3`）**：
-   - 解码 HLG 主图时同步下采样生成长边约 1024–1280 px（60MP 对应 `1188×792`）的无压缩 **8-bit 灰度 PNG**（`color_type = 0`，走 Skia `SkColorType::kGray_8` / `ALPHA_8` 单通道路径，约 0.9 MB），逐像素增益严格等于肩部压缩标量比 `M / compressed`，使单通道 Gainmap 能无损还原真实高光色相。
-   - 按整图 99.9% 分位数动态计算 `maxRatio`（上限 `4.0`，完整吃满 `[0..255]` 精度；低于 `1.25` 的平光图自动省略 Gainmap，避免无意义切入 HDR 模式引发全局闪暗）。
+   - 遇到 HLG（`transfer == 18`）时，在解码阶段通过动态小块抢占多线程原地完成 **ITU-R BT.2100 / BT.2408 保色相曲线**（`gamma = 1.15`，漫反射白 `0.75 → 1.12` 线性白，高于 `0.72` 通过 4096 项插值 LUT 替代逐像素 `expf()` 做 C1 平滑指数肩部压缩，三通道同比例缩放），消除逐通道 ACES 导致的夕阳暖色偏黄与暗部死黑；扫描行输出采用逐比特精确的无乘除量化与 AArch64 NEON（`vld3q_u16`/`vst4_u8`）打包（60MP 扫描行约 `100 ms`），按上层需求输出 `RGB565`、`RGBA8888`、`BGRA8888` 或 `RGBA1010102`。
+4. **动态 Ultra HDR Gainmap 与 `BitmapRegionDecoder` 放大支持（`0.2.0`–`0.3.0`）**：
+   - 解码 HLG 主图时并行下采样并以单缓冲直写（zlib stored-block + slice-by-4 CRC32）生成长边约 1024–1280 px（60MP 对应 `1188×792`）的无压缩 **8-bit 灰度 PNG**（`color_type = 0`，走 Skia `SkColorType::kGray_8` / `ALPHA_8` 单通道路径，约 0.9 MB），逐像素增益严格等于肩部压缩标量比 `M / compressed`，使单通道 Gainmap 能无损还原真实高光色相。
+   - 按整图 99.9% 分位数动态计算 `maxRatio`（上限 `4.0`，查表归一化吃满 `[0..255]` 精度；低于 `1.25` 的平光图自动省略 Gainmap，避免无意义切入 HDR 模式引发全局闪暗）。
    - 写入前校验 Android 14–16 稳定的 `SkGainmapInfo` 前缀（`0x00..0x5B`）默认值指纹，不触碰尾部版本差异字段，防止跨版本 ABI 越界。
-   - 维护进程级 **8 项 Gainmap LRU 缓存**（含平光图负缓存）与冷启动惰性解码兜底，使 `BitmapRegionDecoder::MakeFromStream` 在 `init()` 之后即可零重解拿到 Gainmap，放大切块同样保持 HDR。
+   - 维护进程级 **8 项 Gainmap LRU 缓存**（与 `DecodeQueue` 共享单次 4 路 64-bit 快速哈希，含平光图负缓存）与冷启动惰性解码兜底，使 `BitmapRegionDecoder::MakeFromStream` 在 `init()` 之后即可零重解拿到 Gainmap，放大切块同样保持 HDR。
 5. **并发与内存保护**：
    - 并发打开同一张图片时共享内存中的只读解码结果（单张 60MP RGB16 约 `345 MiB`，最后一个读取者释放后立即回收；约 0.9 MB 的 Gainmap 独立于解码槽存活）。
    - 不同图片通过进程内有界 FIFO 队列排队（最多 8 张排队任务、64 个等待读取者、256 MiB 已准入压缩输入；等待上限为后台 15 秒 / 主线程 250 毫秒）。
@@ -31,7 +31,7 @@
 
 ## 安装与回退
 
-1. 在 Magisk 或 KernelSU（需已开启 Zygisk）中刷入 `sony-heif-entry-0.2.3-arm64.zip`。
+1. 在 Magisk 或 KernelSU（需已开启 Zygisk）中刷入 `sony-heif-entry-0.3.0-arm64.zip`。
 2. 重启手机或强行停止并重新启动目标应用，使新进程加载模块。
 3. 可选通过 ADB 查看运行日志：
    ```sh
@@ -56,7 +56,7 @@
    ```powershell
    .\build.ps1 -AndroidSdk "<Android SDK 路径>" -RustToolchain "<Rust 工具链路径>"
    ```
-   构建产物输出在 `build/` 与 `dist/sony-heif-entry-0.2.3-arm64.zip`。
+   构建产物输出在 `build/` 与 `dist/sony-heif-entry-0.3.0-arm64.zip`。
 3. 运行主机单元测试与包结构/ELF 校验：
    ```powershell
    .\test.ps1 -RustToolchain "<Rust 工具链路径>"

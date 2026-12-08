@@ -94,8 +94,7 @@ fn preflight_tiles(ctx:&Context<'_>,p:&heic_rs::ImageInfo)->Result<(),String>{
     Ok(())
 }
 
-fn encoded_color(bytes: &[u8]) -> Result<Nclx, String> {
-    let ctx = Context::open(bytes).map_err(|e| e.to_string())?;
+fn encoded_color(ctx: &Context<'_>) -> Result<Nclx, String> {
     let primary = ctx.props(ctx.meta.primary).map_err(|e| e.to_string())?;
     if let Some(nclx) = primary.nclx { return Ok(nclx); }
     if let Some((_, tiles)) = ctx.grid(ctx.meta.primary).map_err(|e| e.to_string())? {
@@ -112,8 +111,9 @@ pub fn probe_bytes(bytes: &[u8]) -> Result<HifInfo, String> {
     if p.width == 0 || p.height == 0 || u64::from(p.width) * u64::from(p.height) > MAX_PIXELS {
         return Err("pixel limit".into());
     }
-    preflight_tiles(&Context::open(bytes).map_err(|e|e.to_string())?,&p)?;
-    let color = encoded_color(bytes)?;
+    let ctx = Context::open(bytes).map_err(|e| e.to_string())?;
+    preflight_tiles(&ctx, &p)?;
+    let color = encoded_color(&ctx)?;
     if !matches!(color.transfer, 1 | 2 | 13 | 18) { return Err("unsupported transfer curve".into()); }
     let chroma = match p.chroma { ChromaFormat::Monochrome => 0, ChromaFormat::Yuv420 => 1,
         ChromaFormat::Yuv422 => 2, ChromaFormat::Yuv444 => 3 };
@@ -129,6 +129,7 @@ pub struct Decoded {
     pub pixels: Vec<u8>,
     pub gainmap_png: Vec<u8>,
     pub gainmap_max_ratio: f32,
+    tone_mapped: bool,
     _reservation: Option<DecodeReservation>,
 }
 pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
@@ -136,15 +137,23 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     let info=probe_bytes(bytes)?;
     let mut options=heic_rs::DecodeOptions::default().with_layout(heic_rs::PixelLayout::Rgb16)
         .with_max_pixels(Some(MAX_PIXELS)).with_alpha(false);
-    options.threads=Some(2);
-    let image=heic_rs::decode(bytes,&options).map_err(|e|e.to_string())?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
+    options.threads = Some(threads);
+    let mut image=heic_rs::decode(bytes,&options).map_err(|e|e.to_string())?;
     if (image.width,image.height)!=(info.width,info.height) { return Err("decoded dimensions differ from metadata".into()); }
     let (gainmap_png, gainmap_max_ratio) = if info.hlg != 0 {
-        build_hlg_gainmap_png(info.width, info.height, &image.data)
+        let gm = build_hlg_gainmap_png_with_threads(info.width, info.height, &image.data, threads);
+        transform_hlg_to_p3_in_place(&mut image.data, threads);
+        gm
+    } else if info.primaries == PRIMARIES_BT2020 {
+        transform_bt2020_sdr_to_p3_in_place(&mut image.data, threads);
+        (Vec::new(), 1.0)
     } else {
         (Vec::new(), 1.0)
     };
-    Ok(Decoded{info,pixels:image.data,gainmap_png,gainmap_max_ratio,_reservation:Some(reservation)})
+    Ok(Decoded{info,pixels:image.data,gainmap_png,gainmap_max_ratio,tone_mapped:true,_reservation:Some(reservation)})
 }
 
 // ITU-R BT.2100 / BT.2408 hue-preserving HLG viewing & Gainmap parameters:
@@ -156,32 +165,91 @@ const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
 const HLG_SHOULDER_KNEE: f32 = 0.72;
 const HLG_SHOULDER_HEAD: f32 = 1.0 - HLG_SHOULDER_KNEE;
 
-struct HlgTables { inverse:Vec<f32>, ootf_gain:Vec<f32>, srgb_eotf:Vec<f32>, srgb_oetf:Vec<u16> }
-static HLG_TABLES:OnceLock<HlgTables> = OnceLock::new();
+// Direct-indexed LUTs (zero per-pixel expf()/powf()/lerp):
+// inverse (256 KiB) + srgb_oetf (128 KiB) fit in ARM64 per-core L2/shared L3, while
+// ootf_gain (32 KiB) + shoulder_scale (16 KiB) stay resident in L1D cache.
+const OOTF_N: usize = 16384;
+const SHOULDER_N: usize = 4096;
+const SHOULDER_MAX_M: f32 = 4.0;
+const SHOULDER_SCALE_IDX: f32 = SHOULDER_N as f32 / (SHOULDER_MAX_M - HLG_SHOULDER_KNEE);
+
+struct HlgTables {
+    inverse: Vec<f32>,
+    ootf_gain: Vec<f32>,
+    shoulder_scale: [f32; SHOULDER_N + 2],
+    srgb_eotf: Vec<f32>,
+    srgb_oetf: Vec<u16>,
+}
+static HLG_TABLES: OnceLock<Box<HlgTables>> = OnceLock::new();
 fn hlg_tables() -> &'static HlgTables {
     HLG_TABLES.get_or_init(|| {
-        let mut inverse=Vec::with_capacity(65536);
-        let mut ootf_gain=Vec::with_capacity(65536);
-        let mut srgb_eotf=Vec::with_capacity(65536);
-        let mut srgb_oetf=Vec::with_capacity(65536);
+        let mut inverse = Vec::with_capacity(65536);
+        let mut srgb_eotf = Vec::with_capacity(65536);
+        let mut srgb_oetf = Vec::with_capacity(65536);
+        for i in 0..=65535 {
+            let v = i as f32 / 65535.0;
+            inverse.push(if v <= 0.5 {
+                v * v / 3.0
+            } else {
+                (((v - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+            });
+            srgb_eotf.push(if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+            let o = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            srgb_oetf.push((o.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+        }
         let hdr_scale = HLG_WHITE_TARGET / HLG_DIFFUSE_WHITE_LINEAR.powf(HLG_OOTF_GAMMA);
         let gamma_m1 = HLG_OOTF_GAMMA - 1.0;
-        for i in 0..=65535 {
-            let v=i as f32/65535.0;
-            inverse.push(if v<=0.5 {v*v/3.0} else {(((v-0.55991073)/0.17883277).exp()+0.28466892)/12.0});
-            // Indexed by sqrt(y2020) for fine precision in deep shadows without per-pixel powf().
-            let y = v * v;
+        let mut ootf_gain = Vec::with_capacity(OOTF_N);
+        for i in 0..OOTF_N {
+            let s = i as f32 / (OOTF_N - 1) as f32;
+            let y = s * s;
             ootf_gain.push(if y > 0.0 { y.powf(gamma_m1) * hdr_scale } else { 0.0 });
-            srgb_eotf.push(if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)});
-            let o=if v<=0.0031308 {12.92*v} else {1.055*v.powf(1.0/2.4)-0.055};
-            srgb_oetf.push((o.clamp(0.0,1.0)*65535.0+0.5) as u16);
         }
-        HlgTables{inverse,ootf_gain,srgb_eotf,srgb_oetf}
+        let mut shoulder_scale = [1.0f32; SHOULDER_N + 2];
+        for i in 0..=SHOULDER_N {
+            let m = HLG_SHOULDER_KNEE
+                + (i as f32 / SHOULDER_N as f32) * (SHOULDER_MAX_M - HLG_SHOULDER_KNEE);
+            let compressed = HLG_SHOULDER_KNEE
+                + HLG_SHOULDER_HEAD * (1.0 - (-(m - HLG_SHOULDER_KNEE) / HLG_SHOULDER_HEAD).exp());
+            shoulder_scale[i] = compressed / m;
+        }
+        shoulder_scale[SHOULDER_N + 1] = shoulder_scale[SHOULDER_N];
+        Box::new(HlgTables {
+            inverse,
+            ootf_gain,
+            shoulder_scale,
+            srgb_eotf,
+            srgb_oetf,
+        })
     })
 }
 
+#[inline(always)]
+fn hlg_inverse_u16(t: &HlgTables, v: u16) -> f32 {
+    t.inverse[v as usize]
+}
+
+#[inline(always)]
+fn srgb_oetf_u16(t: &HlgTables, v: f32) -> u16 {
+    let idx = ((v.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize).min(65535);
+    t.srgb_oetf[idx]
+}
+
+#[inline(always)]
+fn shoulder_scale(t: &HlgTables, m: f32) -> f32 {
+    if m >= SHOULDER_MAX_M {
+        1.0 / m
+    } else {
+        let x = ((m - HLG_SHOULDER_KNEE) * SHOULDER_SCALE_IDX).clamp(0.0, SHOULDER_N as f32);
+        let i = (x as usize).min(SHOULDER_N);
+        let f = x - i as f32;
+        let a = t.shoulder_scale[i];
+        a + (t.shoulder_scale[i + 1] - a) * f
+    }
+}
+
 // BT.2020 Linear (D65) -> Display P3 Linear (D65).
-#[inline]
+#[inline(always)]
 fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
     [
          1.343578*r - 0.282180*g - 0.061399*b,
@@ -193,34 +261,118 @@ fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
 // Ratio-preserving BT.2100 HLG -> Display P3 linear SDR + exact scalar Gainmap ratio.
 // Because all three channels share the same scale factor (compressed / m), warm highlights
 // retain exact hue and single-channel grayscale Ultra HDR Gainmaps reconstruct true HDR color.
-#[inline]
+#[inline(always)]
 fn hlg_linear_to_p3_sdr_and_ratio(t:&HlgTables, r:f32, g:f32, b:f32) -> ([f32;3], f32) {
     let y2020=(0.2627*r+0.6780*g+0.0593*b).clamp(0.0,1.0);
-    let ootf=t.ootf_gain[(y2020.sqrt()*65535.0+0.5) as usize];
+    let ootf_idx = ((y2020.sqrt() * (OOTF_N - 1) as f32 + 0.5) as usize).min(OOTF_N - 1);
+    let ootf = t.ootf_gain[ootf_idx];
     let p3=bt2020_to_p3(r,g,b);
     let hdr=[(p3[0]*ootf).max(0.0),(p3[1]*ootf).max(0.0),(p3[2]*ootf).max(0.0)];
     let m=hdr[0].max(hdr[1]).max(hdr[2]);
     if m<=HLG_SHOULDER_KNEE || m<=1e-7 {
         (hdr, 1.0)
     } else {
-        let compressed=HLG_SHOULDER_KNEE+HLG_SHOULDER_HEAD*(1.0-(-(m-HLG_SHOULDER_KNEE)/HLG_SHOULDER_HEAD).exp());
-        let scale=compressed/m;
-        ([hdr[0]*scale, hdr[1]*scale, hdr[2]*scale], (m/compressed).clamp(1.0,GAINMAP_MAX_RATIO_CAP))
+        let scale=shoulder_scale(t, m);
+        let ratio = if m >= SHOULDER_MAX_M {
+            GAINMAP_MAX_RATIO_CAP
+        } else {
+            (1.0 / scale).clamp(1.0, GAINMAP_MAX_RATIO_CAP)
+        };
+        ([hdr[0]*scale, hdr[1]*scale, hdr[2]*scale], ratio)
     }
 }
 
+#[inline(always)]
+fn hlg_to_sdr_with_tables(t: &HlgTables, rgb: [u16; 3]) -> [u16; 3] {
+    let r = t.inverse[rgb[0] as usize];
+    let g = t.inverse[rgb[1] as usize];
+    let b = t.inverse[rgb[2] as usize];
+    let y2020 = (0.2627 * r + 0.6780 * g + 0.0593 * b).clamp(0.0, 1.0);
+    let ootf_idx = ((y2020.sqrt() * (OOTF_N - 1) as f32 + 0.5) as usize).min(OOTF_N - 1);
+    let ootf = t.ootf_gain[ootf_idx];
+    let p3 = bt2020_to_p3(r, g, b);
+    let hdr = [(p3[0] * ootf).max(0.0), (p3[1] * ootf).max(0.0), (p3[2] * ootf).max(0.0)];
+    let m = hdr[0].max(hdr[1]).max(hdr[2]);
+    let sdr = if m <= HLG_SHOULDER_KNEE || m <= 1e-7 {
+        hdr
+    } else {
+        let scale = shoulder_scale(t, m);
+        [hdr[0] * scale, hdr[1] * scale, hdr[2] * scale]
+    };
+    [
+        srgb_oetf_u16(t, sdr[0]),
+        srgb_oetf_u16(t, sdr[1]),
+        srgb_oetf_u16(t, sdr[2]),
+    ]
+}
+
+#[inline(always)]
+fn bt2020_sdr_to_p3_with_tables(t: &HlgTables, rgb: [u16; 3]) -> [u16; 3] {
+    let r = t.srgb_eotf[rgb[0] as usize];
+    let g = t.srgb_eotf[rgb[1] as usize];
+    let b = t.srgb_eotf[rgb[2] as usize];
+    let linear = bt2020_to_p3(r, g, b);
+    [
+        srgb_oetf_u16(t, linear[0]),
+        srgb_oetf_u16(t, linear[1]),
+        srgb_oetf_u16(t, linear[2]),
+    ]
+}
+
+fn transform_rgb16_in_place<F: Fn(&HlgTables, [u16; 3]) -> [u16; 3] + Sync>(
+    pixels: &mut [u8],
+    threads: usize,
+    f: F,
+) {
+    let t = hlg_tables();
+    let total_pixels = pixels.len() / 6;
+    let work = |chunk: &mut [u8]| {
+        for p in chunk.chunks_exact_mut(6) {
+            let rgb = [
+                u16::from_ne_bytes([p[0], p[1]]),
+                u16::from_ne_bytes([p[2], p[3]]),
+                u16::from_ne_bytes([p[4], p[5]]),
+            ];
+            let out = f(t, rgb);
+            p[0..2].copy_from_slice(&out[0].to_ne_bytes());
+            p[2..4].copy_from_slice(&out[1].to_ne_bytes());
+            p[4..6].copy_from_slice(&out[2].to_ne_bytes());
+        }
+    };
+    if threads <= 1 || total_pixels < 4096 {
+        work(pixels);
+        return;
+    }
+    // Dynamic small-chunk work queue prevents big.LITTLE stragglers on mobile SoCs.
+    let chunk_bytes = (65536usize.min(total_pixels.div_ceil(threads * 4).max(1024))) * 6;
+    let queue = std::sync::Mutex::new(pixels.chunks_mut(chunk_bytes));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let next = { queue.lock().unwrap().next() };
+                    let Some(chunk) = next else { break; };
+                    work(chunk);
+                }
+            });
+        }
+    });
+}
+
+fn transform_hlg_to_p3_in_place(pixels: &mut [u8], threads: usize) {
+    transform_rgb16_in_place(pixels, threads, hlg_to_sdr_with_tables);
+}
+
+fn transform_bt2020_sdr_to_p3_in_place(pixels: &mut [u8], threads: usize) {
+    transform_rgb16_in_place(pixels, threads, bt2020_sdr_to_p3_with_tables);
+}
+
 pub fn hlg_to_sdr(rgb:[u16;3]) -> [u16;3] {
-    let t=hlg_tables();
-    let [r,g,b]=rgb.map(|v|t.inverse[v as usize]);
-    let (sdr,_)=hlg_linear_to_p3_sdr_and_ratio(t,r,g,b);
-    sdr.map(|v|t.srgb_oetf[(v.clamp(0.0,1.0)*65535.0+0.5) as usize])
+    hlg_to_sdr_with_tables(hlg_tables(), rgb)
 }
 
 pub fn bt2020_sdr_to_p3(rgb:[u16;3]) -> [u16;3] {
-    let t=hlg_tables();
-    let [r,g,b]=rgb.map(|v|t.srgb_eotf[v as usize]);
-    let linear=bt2020_to_p3(r,g,b);
-    linear.map(|v|t.srgb_oetf[(v.clamp(0.0,1.0)*65535.0+0.5) as usize])
+    bt2020_sdr_to_p3_with_tables(hlg_tables(), rgb)
 }
 
 pub fn hlg_gain_ratio_from_linear_bt2020(r:f32, g:f32, b:f32) -> f32 {
@@ -234,8 +386,9 @@ pub fn encode_gain_ratio_u8(ratio:f32, max_ratio:f32) -> u8 {
     (norm*255.0+0.5).clamp(0.0,255.0) as u8
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+// Slice-by-4 CRC32 tables (4 KiB total) for fast single-pass PNG IDAT checksums.
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -244,15 +397,34 @@ const CRC32_TABLE: [u32; 256] = {
             c = if (c & 1) != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut i = 0;
+    while i < 256 {
+        let mut c = tables[0][i];
+        let mut t = 1;
+        while t < 4 {
+            c = tables[0][(c & 0xff) as usize] ^ (c >> 8);
+            tables[t][i] = c;
+            t += 1;
+        }
+        i += 1;
+    }
+    tables
 };
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = CRC32_TABLES[3][(crc & 0xff) as usize]
+            ^ CRC32_TABLES[2][((crc >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((crc >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(crc >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
 }
@@ -267,50 +439,19 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-// Encodes an 8-bit grayscale image as an uncompressed (zlib stored-block) PNG.
+// Encodes an 8-bit grayscale image as an uncompressed (zlib stored-block) PNG
+// in a single preallocated buffer (zero intermediate raw/zlib copies).
 // Skia's SkPngCodec decodes PNG color_type=0 as SkEncodedInfo::kGray_Color ->
 // SkColorType::kGray_8 (ALPHA_8), hitting Android's single-channel Gainmap fast path
 // with zero external compression crates.
 pub fn encode_gray8_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
     assert_eq!(gray.len(), (width as usize) * (height as usize));
-    let raw_len = (height as usize) * (width as usize + 1);
+    let w = width as usize;
+    let raw_len = (height as usize) * (w + 1);
     let num_blocks = raw_len.div_ceil(65535).max(1);
     let zlib_len = 2 + raw_len + num_blocks * 5 + 4;
-    let mut zlib = Vec::with_capacity(zlib_len);
-    zlib.push(0x78);
-    zlib.push(0x01);
 
-    let mut raw = Vec::with_capacity(raw_len);
-    for row in gray.chunks_exact(width as usize) {
-        raw.push(0); // PNG filter type 0 (None)
-        raw.extend_from_slice(row);
-    }
-
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for chunk in raw.chunks(5552) {
-        for &b in chunk {
-            s1 += u32::from(b);
-            s2 += s1;
-        }
-        s1 %= 65521;
-        s2 %= 65521;
-    }
-
-    let mut pos = 0;
-    while pos < raw.len() {
-        let len = (raw.len() - pos).min(65535);
-        let is_last = pos + len == raw.len();
-        zlib.push(if is_last { 0x01 } else { 0x00 });
-        let len16 = len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + len]);
-        pos += len;
-    }
-    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
-
-    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib_len + 12);
     png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
@@ -318,7 +459,68 @@ pub fn encode_gray8_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
     ihdr[8] = 8; // bit depth
     ihdr[9] = 0; // grayscale
     write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
+
+    // Stream IDAT stored-deflate blocks directly into `png` while computing Adler-32.
+    png.extend_from_slice(&(zlib_len as u32).to_be_bytes());
+    let idat_tag_start = png.len();
+    png.extend_from_slice(b"IDAT");
+    png.push(0x78);
+    png.push(0x01);
+
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    let mut adler_rem: usize = 5552;
+    let mut raw_rem = raw_len;
+    let mut block_rem: usize = 0;
+
+    let mut emit_bytes = |mut slice: &[u8]| {
+        while !slice.is_empty() {
+            if block_rem == 0 {
+                let blen = raw_rem.min(65535);
+                let is_last = blen == raw_rem;
+                png.push(if is_last { 0x01 } else { 0x00 });
+                let len16 = blen as u16;
+                png.extend_from_slice(&len16.to_le_bytes());
+                png.extend_from_slice(&(!len16).to_le_bytes());
+                block_rem = blen;
+            }
+            let take = slice.len().min(block_rem);
+            let part = &slice[..take];
+            png.extend_from_slice(part);
+            let mut p = part;
+            while !p.is_empty() {
+                let n = p.len().min(adler_rem);
+                for &b in &p[..n] {
+                    s1 += u32::from(b);
+                    s2 += s1;
+                }
+                adler_rem -= n;
+                if adler_rem == 0 {
+                    s1 %= 65521;
+                    s2 %= 65521;
+                    adler_rem = 5552;
+                }
+                p = &p[n..];
+            }
+            block_rem -= take;
+            raw_rem -= take;
+            slice = &slice[take..];
+        }
+    };
+
+    if raw_len == 0 {
+        png.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        for row in gray.chunks_exact(w) {
+            emit_bytes(&[0u8]);
+            emit_bytes(row);
+        }
+    }
+    s1 %= 65521;
+    s2 %= 65521;
+    png.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    let idat_crc = !crc32_update(0xFFFF_FFFF, &png[idat_tag_start..]);
+    png.extend_from_slice(&idat_crc.to_be_bytes());
     write_png_chunk(&mut png, b"IEND", &[]);
     png
 }
@@ -332,53 +534,106 @@ pub fn gainmap_dimensions(width: u32, height: u32) -> (u32, u32, u32) {
 }
 
 pub fn build_hlg_gainmap_png(width: u32, height: u32, pixels: &[u8]) -> (Vec<u8>, f32) {
+    build_hlg_gainmap_png_with_threads(width, height, pixels, 1)
+}
+
+fn build_hlg_gainmap_png_with_threads(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    threads: usize,
+) -> (Vec<u8>, f32) {
     if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) * 6 {
         return (Vec::new(), 1.0);
     }
     let t = hlg_tables();
     let (gw, gh, step) = gainmap_dimensions(width, height);
-    let count = (gw as usize) * (gh as usize);
+    let gw_usize = gw as usize;
+    let gh_usize = gh as usize;
+    let count = gw_usize * gh_usize;
     let mut ratios = vec![1.0f32; count];
-    let mut hist = [0u32; 256];
     let row_bytes = (width as usize) * 6;
-    let offsets: &[(u32, u32)] = if step >= 4 {
+    let (offsets_buf, offsets_len): ([(u32, u32); 4], usize) = if step >= 4 {
         let q1 = step / 4;
         let q3 = (step * 3) / 4;
-        &[(q1, q1), (q3, q1), (q1, q3), (q3, q3)]
+        ([(q1, q1), (q3, q1), (q1, q3), (q3, q3)], 4)
     } else if step >= 2 {
-        &[(0, 0), (1, 0), (0, 1), (1, 1)]
+        ([(0, 0), (1, 0), (0, 1), (1, 1)], 4)
     } else {
-        &[(0, 0)]
+        ([(0, 0), (0, 0), (0, 0), (0, 0)], 1)
     };
-    let inv_n = 1.0 / (offsets.len() as f32);
-    let mut peak_ratio = 1.0f32;
-    for gy in 0..gh {
-        let base_y = gy * step;
-        let out_row = &mut ratios[(gy as usize) * (gw as usize)..((gy + 1) as usize) * (gw as usize)];
-        for gx in 0..gw {
-            let base_x = gx * step;
-            let mut sr = 0.0f32;
-            let mut sg = 0.0f32;
-            let mut sb = 0.0f32;
-            for &(ox, oy) in offsets {
-                let x = (base_x + ox).min(width - 1) as usize;
-                let y = (base_y + oy).min(height - 1) as usize;
-                let idx = y * row_bytes + x * 6;
-                let r16 = u16::from_ne_bytes([pixels[idx], pixels[idx + 1]]);
-                let g16 = u16::from_ne_bytes([pixels[idx + 2], pixels[idx + 3]]);
-                let b16 = u16::from_ne_bytes([pixels[idx + 4], pixels[idx + 5]]);
-                sr += t.inverse[r16 as usize];
-                sg += t.inverse[g16 as usize];
-                sb += t.inverse[b16 as usize];
+    let offsets = &offsets_buf[..offsets_len];
+    let inv_n = 1.0 / (offsets_len as f32);
+    let hist_scale = 255.0 / (GAINMAP_MAX_RATIO_CAP - 1.0);
+
+    let process_band = |start_gy: usize, out_band: &mut [f32]| -> ([u32; 256], f32) {
+        let mut local_hist = [0u32; 256];
+        let mut local_peak = 1.0f32;
+        for (rel_y, out_row) in out_band.chunks_exact_mut(gw_usize).enumerate() {
+            let gy = (start_gy + rel_y) as u32;
+            let base_y = gy * step;
+            for gx in 0..gw {
+                let base_x = gx * step;
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                for &(ox, oy) in offsets {
+                    let x = (base_x + ox).min(width - 1) as usize;
+                    let y = (base_y + oy).min(height - 1) as usize;
+                    let idx = y * row_bytes + x * 6;
+                    let r16 = u16::from_ne_bytes([pixels[idx], pixels[idx + 1]]);
+                    let g16 = u16::from_ne_bytes([pixels[idx + 2], pixels[idx + 3]]);
+                    let b16 = u16::from_ne_bytes([pixels[idx + 4], pixels[idx + 5]]);
+                    sr += hlg_inverse_u16(t, r16);
+                    sg += hlg_inverse_u16(t, g16);
+                    sb += hlg_inverse_u16(t, b16);
+                }
+                let ratio = hlg_linear_to_p3_sdr_and_ratio(t, sr * inv_n, sg * inv_n, sb * inv_n).1;
+                out_row[gx as usize] = ratio;
+                if ratio > local_peak { local_peak = ratio; }
+                let bin = (((ratio - 1.0) * hist_scale + 0.5) as usize).min(255);
+                local_hist[bin] += 1;
             }
-            let ratio = hlg_gain_ratio_from_linear_bt2020(sr * inv_n, sg * inv_n, sb * inv_n);
-            out_row[gx as usize] = ratio;
-            if ratio > peak_ratio { peak_ratio = ratio; }
-            let bin = (((ratio - 1.0) / (GAINMAP_MAX_RATIO_CAP - 1.0)) * 255.0 + 0.5)
-                .clamp(0.0, 255.0) as usize;
-            hist[bin] += 1;
         }
-    }
+        (local_hist, local_peak)
+    };
+
+    let (hist, peak_ratio) = if threads <= 1 || count < 16384 {
+        process_band(0, &mut ratios)
+    } else {
+        let rows_per_chunk = 32usize.min(gh_usize.div_ceil(threads).max(1));
+        let chunk_elems = rows_per_chunk * gw_usize;
+        let queue = std::sync::Mutex::new(ratios.chunks_mut(chunk_elems).enumerate());
+        let partials: Vec<([u32; 256], f32)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                handles.push(s.spawn(|| {
+                    let mut worker_hist = [0u32; 256];
+                    let mut worker_peak = 1.0f32;
+                    loop {
+                        let next = { queue.lock().unwrap().next() };
+                        let Some((ci, band)) = next else { break; };
+                        let (lh, lp) = process_band(ci * rows_per_chunk, band);
+                        for (dst, &src) in worker_hist.iter_mut().zip(lh.iter()) {
+                            *dst += src;
+                        }
+                        if lp > worker_peak { worker_peak = lp; }
+                    }
+                    (worker_hist, worker_peak)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut total_hist = [0u32; 256];
+        let mut total_peak = 1.0f32;
+        for (lh, lp) in partials {
+            for (dst, &src) in total_hist.iter_mut().zip(lh.iter()) {
+                *dst += src;
+            }
+            if lp > total_peak { total_peak = lp; }
+        }
+        (total_hist, total_peak)
+    };
 
     // Use a robust p99.9 peak on real photos so isolated hot pixels cannot inflate desiredRatio,
     // while small synthetic images use exact peak_ratio.
@@ -404,37 +659,194 @@ pub fn build_hlg_gainmap_png(width: u32, height: u32, pixels: &[u8]) -> (Vec<u8>
         return (Vec::new(), 1.0);
     }
 
+    // 4 KiB LUT replaces up to ~1M per-pixel libm log2f() calls with < 0.15 LSB quantization error.
+    const GM_LUT_N: usize = 4096;
     let inv_log2_max = 1.0 / actual_max_ratio.log2();
+    let span = actual_max_ratio - 1.0;
+    let inv_span = (GM_LUT_N as f32) / span;
+    let mut ratio_lut = [0u8; GM_LUT_N + 1];
+    for (i, slot) in ratio_lut.iter_mut().enumerate() {
+        let r = 1.0 + (i as f32 / GM_LUT_N as f32) * span;
+        let norm = (r.log2() * inv_log2_max).clamp(0.0, 1.0);
+        *slot = (norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    ratio_lut[0] = 0;
+    ratio_lut[GM_LUT_N] = 255;
+
     let mut gray = vec![0u8; count];
     for (out, &ratio) in gray.iter_mut().zip(ratios.iter()) {
         if ratio > 1.0 {
-            let norm = (ratio.min(actual_max_ratio).log2() * inv_log2_max).clamp(0.0, 1.0);
-            *out = (norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let idx = (((ratio - 1.0) * inv_span + 0.5) as usize).min(GM_LUT_N);
+            *out = ratio_lut[idx];
         }
     }
     (encode_gray8_png(gw, gh, &gray), actual_max_ratio)
 }
 
+// Bit-exact equivalent of ((v as u32 * 255 + 32767) / 65535) as u8 for all v in 0..=65535.
+#[inline(always)]
+fn q255_u16(v: u16) -> u8 {
+    let u = v.saturating_add(128);
+    ((u - (u >> 8)) >> 8) as u8
+}
+
+// Bit-exact equivalent of (v as u32 * m + 32767) / 65535 for all v in 0..=65535 and m <= 1023.
+#[inline(always)]
+fn quant_u16(v: u16, m: u32) -> u32 {
+    let x = u32::from(v) * m + 32768;
+    (x + (x >> 16)) >> 16
+}
+
+fn pack_rgb16_to_rgba8<const BGR: bool>(src: &[u8], dst: &mut [u8]) {
+    let mut src_chunks = src.chunks_exact(48);
+    let mut dst_chunks = dst.chunks_exact_mut(32);
+    #[cfg(target_arch = "aarch64")]
+    if (src.as_ptr() as usize) & 1 == 0 {
+        use std::arch::aarch64::*;
+        unsafe {
+            let c128 = vdupq_n_u16(128);
+            let alpha = vdup_n_u8(255);
+            for (s, d) in src_chunks.by_ref().zip(dst_chunks.by_ref()) {
+                let rgb = vld3q_u16(s.as_ptr() as *const u16);
+                let r_u = vqaddq_u16(rgb.0, c128);
+                let g_u = vqaddq_u16(rgb.1, c128);
+                let b_u = vqaddq_u16(rgb.2, c128);
+                let r8 = vshrn_n_u16::<8>(vsubq_u16(r_u, vshrq_n_u16::<8>(r_u)));
+                let g8 = vshrn_n_u16::<8>(vsubq_u16(g_u, vshrq_n_u16::<8>(g_u)));
+                let b8 = vshrn_n_u16::<8>(vsubq_u16(b_u, vshrq_n_u16::<8>(b_u)));
+                let out = if BGR {
+                    uint8x8x4_t(b8, g8, r8, alpha)
+                } else {
+                    uint8x8x4_t(r8, g8, b8, alpha)
+                };
+                vst4_u8(d.as_mut_ptr(), out);
+            }
+        }
+    } else {
+        for (s, d) in src_chunks.by_ref().zip(dst_chunks.by_ref()) {
+            let s: &[u8; 48] = s.try_into().unwrap();
+            let d: &mut [u8; 32] = d.try_into().unwrap();
+            for k in 0..8 {
+                let si = k * 6;
+                let di = k * 4;
+                let r = q255_u16(u16::from_ne_bytes([s[si], s[si + 1]]));
+                let g = q255_u16(u16::from_ne_bytes([s[si + 2], s[si + 3]]));
+                let b = q255_u16(u16::from_ne_bytes([s[si + 4], s[si + 5]]));
+                if BGR {
+                    d[di] = b; d[di + 1] = g; d[di + 2] = r; d[di + 3] = 255;
+                } else {
+                    d[di] = r; d[di + 1] = g; d[di + 2] = b; d[di + 3] = 255;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (s, d) in src_chunks.by_ref().zip(dst_chunks.by_ref()) {
+        let s: &[u8; 48] = s.try_into().unwrap();
+        let d: &mut [u8; 32] = d.try_into().unwrap();
+        for k in 0..8 {
+            let si = k * 6;
+            let di = k * 4;
+            let r = q255_u16(u16::from_ne_bytes([s[si], s[si + 1]]));
+            let g = q255_u16(u16::from_ne_bytes([s[si + 2], s[si + 3]]));
+            let b = q255_u16(u16::from_ne_bytes([s[si + 4], s[si + 5]]));
+            if BGR {
+                d[di] = b; d[di + 1] = g; d[di + 2] = r; d[di + 3] = 255;
+            } else {
+                d[di] = r; d[di + 1] = g; d[di + 2] = b; d[di + 3] = 255;
+            }
+        }
+    }
+    for (p, out) in src_chunks
+        .remainder()
+        .chunks_exact(6)
+        .zip(dst_chunks.into_remainder().chunks_exact_mut(4))
+    {
+        let r = q255_u16(u16::from_ne_bytes([p[0], p[1]]));
+        let g = q255_u16(u16::from_ne_bytes([p[2], p[3]]));
+        let b = q255_u16(u16::from_ne_bytes([p[4], p[5]]));
+        if BGR {
+            out[0] = b; out[1] = g; out[2] = r; out[3] = 255;
+        } else {
+            out[0] = r; out[1] = g; out[2] = b; out[3] = 255;
+        }
+    }
+}
+
+fn pack_rgb16_to_rgb565(src: &[u8], dst: &mut [u8]) {
+    for (p, out) in src.chunks_exact(6).zip(dst.chunks_exact_mut(2)) {
+        let r = quant_u16(u16::from_ne_bytes([p[0], p[1]]), 31);
+        let g = quant_u16(u16::from_ne_bytes([p[2], p[3]]), 63);
+        let b = quant_u16(u16::from_ne_bytes([p[4], p[5]]), 31);
+        out.copy_from_slice(&((r << 11 | g << 5 | b) as u16).to_ne_bytes());
+    }
+}
+
+fn pack_rgb16_to_rgba1010102(src: &[u8], dst: &mut [u8]) {
+    for (p, out) in src.chunks_exact(6).zip(dst.chunks_exact_mut(4)) {
+        let r = quant_u16(u16::from_ne_bytes([p[0], p[1]]), 1023);
+        let g = quant_u16(u16::from_ne_bytes([p[2], p[3]]), 1023);
+        let b = quant_u16(u16::from_ne_bytes([p[4], p[5]]), 1023);
+        out.copy_from_slice(&(r | g << 10 | b << 20 | 3 << 30).to_ne_bytes());
+    }
+}
+
+fn write_row_transformed<F: Fn(&HlgTables, [u16; 3]) -> [u16; 3]>(
+    src: &[u8],
+    format: u32,
+    dst: &mut [u8],
+    f: F,
+) {
+    let t = hlg_tables();
+    let bpp = if format == 0 { 2 } else { 4 };
+    for (p, out) in src.chunks_exact(6).zip(dst.chunks_exact_mut(bpp)) {
+        let [r, g, b] = f(
+            t,
+            [
+                u16::from_ne_bytes([p[0], p[1]]),
+                u16::from_ne_bytes([p[2], p[3]]),
+                u16::from_ne_bytes([p[4], p[5]]),
+            ],
+        );
+        match format {
+            0 => out.copy_from_slice(
+                &((quant_u16(r, 31) << 11 | quant_u16(g, 63) << 5 | quant_u16(b, 31)) as u16)
+                    .to_ne_bytes(),
+            ),
+            1 => out.copy_from_slice(&[q255_u16(r), q255_u16(g), q255_u16(b), 255]),
+            2 => out.copy_from_slice(&[q255_u16(b), q255_u16(g), q255_u16(r), 255]),
+            3 => out.copy_from_slice(
+                &(quant_u16(r, 1023) | quant_u16(g, 1023) << 10 | quant_u16(b, 1023) << 20 | 3 << 30)
+                    .to_ne_bytes(),
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
 pub fn write_row(image:&Decoded, row:u32, format:u32, dst:&mut[u8]) -> Result<(),String> {
     let bpp=match format {0=>2,1..=3=>4,_=>return Err("unsupported output format".into())};
-    if row>=image.info.height || dst.len()<image.info.width as usize*bpp {return Err("row buffer bounds".into());}
-    let start=row as usize*image.info.width as usize*6;
-    let src=&image.pixels[start..start+image.info.width as usize*6];
-    let is_hlg=image.info.hlg!=0;
-    let is_bt2020_sdr=!is_hlg && image.info.primaries==PRIMARIES_BT2020;
-    for (p,out) in src.chunks_exact(6).zip(dst.chunks_exact_mut(bpp)) {
-        let mut rgb=[u16::from_ne_bytes([p[0],p[1]]),u16::from_ne_bytes([p[2],p[3]]),u16::from_ne_bytes([p[4],p[5]])];
-        if is_hlg {rgb=hlg_to_sdr(rgb);}
-        else if is_bt2020_sdr {rgb=bt2020_sdr_to_p3(rgb);}
-        let [r,g,b]=rgb.map(u32::from);
-        let q=|v:u32,m:u32| (v*m+32767)/65535;
-        match format {
-            0=>out.copy_from_slice(&((q(r,31)<<11|q(g,63)<<5|q(b,31)) as u16).to_ne_bytes()),
-            1=>out.copy_from_slice(&[q(r,255) as u8,q(g,255) as u8,q(b,255) as u8,255]),
-            2=>out.copy_from_slice(&[q(b,255) as u8,q(g,255) as u8,q(r,255) as u8,255]),
-            3=>out.copy_from_slice(&(q(r,1023)|q(g,1023)<<10|q(b,1023)<<20|3<<30).to_ne_bytes()),
-            _=>unreachable!(),
+    let width = image.info.width as usize;
+    if row>=image.info.height || dst.len()<width*bpp {return Err("row buffer bounds".into());}
+    let start=row as usize*width*6;
+    let src=&image.pixels[start..start+width*6];
+    let dst=&mut dst[..width*bpp];
+    if !image.tone_mapped {
+        if image.info.hlg != 0 {
+            write_row_transformed(src, format, dst, hlg_to_sdr_with_tables);
+            return Ok(());
         }
+        if image.info.primaries == PRIMARIES_BT2020 {
+            write_row_transformed(src, format, dst, bt2020_sdr_to_p3_with_tables);
+            return Ok(());
+        }
+    }
+    match format {
+        0 => pack_rgb16_to_rgb565(src, dst),
+        1 => pack_rgb16_to_rgba8::<false>(src, dst),
+        2 => pack_rgb16_to_rgba8::<true>(src, dst),
+        3 => pack_rgb16_to_rgba1010102(src, dst),
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -660,7 +1072,7 @@ mod tests {
         let pixels = [65535u16, 0, 32768].into_iter().flat_map(u16::to_ne_bytes).collect();
         let image=Decoded{
             info:HifInfo{width:1,height:1,primaries:PRIMARIES_BT709,..Default::default()},
-            pixels,gainmap_png:Vec::new(),gainmap_max_ratio:1.0,_reservation:None,
+            pixels,gainmap_png:Vec::new(),gainmap_max_ratio:1.0,tone_mapped:false,_reservation:None,
         };
         let mut dst=[0u8;4];
         write_row(&image,0,1,&mut dst).unwrap(); assert_eq!(dst,[255,0,128,255]);
@@ -685,7 +1097,7 @@ mod tests {
         // is preserved across shoulder compression (no per-channel ACES shift toward pale yellow).
         let t = hlg_tables();
         let sunset_hlg = [50115u16, 42148, 28013];
-        let lin2020 = sunset_hlg.map(|v| t.inverse[v as usize]);
+        let lin2020 = sunset_hlg.map(|v| hlg_inverse_u16(t, v));
         let p3_raw = bt2020_to_p3(lin2020[0], lin2020[1], lin2020[2]);
         let (p3_sdr, ratio) = hlg_linear_to_p3_sdr_and_ratio(t, lin2020[0], lin2020[1], lin2020[2]);
         let expected_rg = p3_raw[0] / p3_raw[1];
@@ -762,11 +1174,11 @@ mod tests {
         // 4. Verify FFI export for both HLG (present) and non-HLG/flat (absent).
         let hlg_img = Decoded {
             info: HifInfo { width: w, height: h, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() },
-            pixels: Vec::new(), gainmap_png: png, gainmap_max_ratio: max_ratio, _reservation: None,
+            pixels: Vec::new(), gainmap_png: png, gainmap_max_ratio: max_ratio, tone_mapped: true, _reservation: None,
         };
         let sdr_img = Decoded {
             info: HifInfo { width: w, height: h, hlg: 0, primaries: PRIMARIES_BT709, ..Default::default() },
-            pixels: Vec::new(), gainmap_png: Vec::new(), gainmap_max_ratio: 1.0, _reservation: None,
+            pixels: Vec::new(), gainmap_png: Vec::new(), gainmap_max_ratio: 1.0, tone_mapped: true, _reservation: None,
         };
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
@@ -776,6 +1188,84 @@ mod tests {
         assert_eq!(unsafe { sony_hif_gainmap(&sdr_img, &mut ptr, &mut len, &mut ratio) }, 0);
         assert!(ptr.is_null() && len == 0 && ratio == 1.0);
         assert_eq!(unsafe { sony_hif_gainmap(std::ptr::null(), &mut ptr, &mut len, &mut ratio) }, -1);
+    }
+
+    #[test]
+    fn fast_quantizers_are_bit_exact_for_all_u16_values() {
+        for v in 0..=65535u16 {
+            let v32 = u32::from(v);
+            assert_eq!(q255_u16(v) as u32, (v32 * 255 + 32767) / 65535, "q255 mismatch at {v}");
+            for m in [31u32, 63, 255, 1023] {
+                assert_eq!(quant_u16(v, m), (v32 * m + 32767) / 65535, "quant mismatch at v={v} m={m}");
+            }
+        }
+    }
+
+    #[test]
+    fn l1_hlg_luts_match_exact_bt2100_reference_and_parallel_equals_serial() {
+        let hdr_scale = HLG_WHITE_TARGET / HLG_DIFFUSE_WHITE_LINEAR.powf(HLG_OOTF_GAMMA);
+        let gamma_m1 = HLG_OOTF_GAMMA - 1.0;
+        let exact_hlg_to_sdr = |rgb: [u16; 3]| -> [u16; 3] {
+            let lin = rgb.map(|c| {
+                let v = c as f32 / 65535.0;
+                if v <= 0.5 { v * v / 3.0 } else { (((v - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0 }
+            });
+            let y2020 = (0.2627 * lin[0] + 0.6780 * lin[1] + 0.0593 * lin[2]).clamp(0.0, 1.0);
+            let ootf = if y2020 > 0.0 { y2020.powf(gamma_m1) * hdr_scale } else { 0.0 };
+            let p3 = bt2020_to_p3(lin[0], lin[1], lin[2]);
+            let hdr = [(p3[0] * ootf).max(0.0), (p3[1] * ootf).max(0.0), (p3[2] * ootf).max(0.0)];
+            let m = hdr[0].max(hdr[1]).max(hdr[2]);
+            let sdr = if m <= HLG_SHOULDER_KNEE || m <= 1e-7 {
+                hdr
+            } else {
+                let compressed = HLG_SHOULDER_KNEE
+                    + HLG_SHOULDER_HEAD * (1.0 - (-(m - HLG_SHOULDER_KNEE) / HLG_SHOULDER_HEAD).exp());
+                let scale = compressed / m;
+                [hdr[0] * scale, hdr[1] * scale, hdr[2] * scale]
+            };
+            sdr.map(|v| {
+                let c = v.clamp(0.0, 1.0);
+                let o = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+                (o.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+            })
+        };
+        let mut max_u16_diff = 0i32;
+        let mut max_u8_diff = 0i32;
+        for r in (0..=65535u32).step_by(2048) {
+            for g in (0..=65535u32).step_by(4096) {
+                for b in (0..=65535u32).step_by(4096) {
+                    let rgb = [r.min(65535) as u16, g.min(65535) as u16, b.min(65535) as u16];
+                    let got = hlg_to_sdr(rgb);
+                    let ref_v = exact_hlg_to_sdr(rgb);
+                    for c in 0..3 {
+                        max_u16_diff = max_u16_diff.max((got[c] as i32 - ref_v[c] as i32).abs());
+                        max_u8_diff = max_u8_diff.max((q255_u16(got[c]) as i32 - q255_u16(ref_v[c]) as i32).abs());
+                    }
+                }
+            }
+        }
+        assert!(max_u16_diff <= 8, "HLG LUT u16 drift too high: {max_u16_diff}");
+        assert!(max_u8_diff <= 1, "HLG LUT u8 drift too high: {max_u8_diff}");
+
+        // Parallel in-place HLG transform must match serial hlg_to_sdr bit-for-bit.
+        let mut buf: Vec<u8> = (0..5000u32)
+            .flat_map(|i| {
+                let r = ((i * 13) & 0xffff) as u16;
+                let g = ((i * 29 + 1000) & 0xffff) as u16;
+                let b = ((i * 53 + 2000) & 0xffff) as u16;
+                [r, g, b].into_iter().flat_map(u16::to_ne_bytes)
+            })
+            .collect();
+        let mut expected = buf.clone();
+        transform_hlg_to_p3_in_place(&mut expected, 1);
+        transform_hlg_to_p3_in_place(&mut buf, 4);
+        assert_eq!(buf, expected);
+
+        // Multi-block PNG encoding (>65535 bytes raw) must verify Adler-32 + CRC32 cleanly.
+        let (pw, ph) = (320u32, 240u32);
+        let gray: Vec<u8> = (0..(pw * ph) as usize).map(|i| (i.wrapping_mul(37) & 0xff) as u8).collect();
+        let png = encode_gray8_png(pw, ph, &gray);
+        assert_eq!(verify_gray8_png(&png, pw, ph), gray);
     }
 
     #[test]

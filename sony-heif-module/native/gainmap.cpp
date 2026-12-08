@@ -110,11 +110,7 @@ const std::array<uint8_t, 492>& displayP3IccProfile() {
 
 GainmapCacheKey computeGainmapCacheKey(const uint8_t* data, size_t size) {
     if (!data || size == 0) return {};
-    uint64_t hash = 14695981039346656037ull;
-    for (size_t i = 0; i < size; ++i) {
-        hash = (hash ^ data[i]) * 1099511628211ull;
-    }
-    return GainmapCacheKey{hash, size};
+    return GainmapCacheKey{sonyHeifFastHash64(data, size), size};
 }
 
 GainmapCacheKey computeGainmapCacheKey(const EncodedImage& encoded) {
@@ -294,7 +290,7 @@ std::shared_ptr<const GainmapPayload> resolveGainmapPayload(
 #ifdef __ANDROID__
     if (gettid() == getpid()) timeout = std::chrono::milliseconds(250);
 #endif
-    auto result = processDecodeQueue().acquire(encoded, timeout);
+    auto result = processDecodeQueue().acquire(encoded, timeout, request.key.hash);
     if (!result.image) {
         GLOG("lazy Gainmap decode failed: %s (elapsed=%llu ms)",
              result.error.data(), static_cast<unsigned long long>(result.elapsedMs));

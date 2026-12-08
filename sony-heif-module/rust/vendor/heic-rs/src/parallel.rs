@@ -72,20 +72,22 @@ where
     items.iter().map(f).collect()
 }
 
-/// Split `out` into row bands and hand each band to `f` along with the index
-/// of its first row.
+/// Split `out` into row bands and hand each band to `f` along with per-worker
+/// reusable state produced by `init` and the index of its first row.
 ///
 /// `rows_per_band` is chosen by the caller, which knows how much work a row
 /// costs; `row_bytes` converts a band back into a row index.
 #[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
-pub(crate) fn for_each_band<F>(
+pub(crate) fn for_each_band_init<T, Init, F>(
     out: &mut [u8],
     row_bytes: usize,
     rows_per_band: usize,
     threads: Threads,
+    init: Init,
     f: F,
 ) where
-    F: Fn(usize, &mut [u8]) + Send + Sync,
+    Init: Fn() -> T + Send + Sync,
+    F: Fn(&mut T, usize, &mut [u8]) + Send + Sync,
 {
     #[cfg(feature = "parallel")]
     if !is_serial(threads) && rows_per_band > 0 && row_bytes > 0 {
@@ -93,8 +95,9 @@ pub(crate) fn for_each_band<F>(
         let band = rows_per_band * row_bytes;
         out.par_chunks_mut(band)
             .enumerate()
-            .for_each(|(i, dst)| f(i * rows_per_band, dst));
+            .for_each_init(init, |state, (i, dst)| f(state, i * rows_per_band, dst));
         return;
     }
-    f(0, out);
+    let mut state = init();
+    f(&mut state, 0, out);
 }

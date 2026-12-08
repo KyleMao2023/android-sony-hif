@@ -31,13 +31,12 @@ SharedDecode::~SharedDecode(){if(raw_){sony_hif_free(raw_);if(released_)released
 DecodeQueue::DecodeQueue():DecodeQueue(Limits{}){}
 DecodeQueue::DecodeQueue(Limits limits):state_(std::make_shared<State>(limits)){}
 DecodeQueue::~DecodeQueue()=default;
-DecodeQueue::Result DecodeQueue::acquire(EncodedImage& input,std::chrono::milliseconds timeout){
+DecodeQueue::Result DecodeQueue::acquire(EncodedImage& input,std::chrono::milliseconds timeout,uint64_t precomputedHash){
     const auto begin=std::chrono::steady_clock::now(),deadline=begin+timeout;
     Result result;
     auto fail=[&](const char* text){std::snprintf(result.error.data(),result.error.size(),"%s",text);};
     if(!input||input->empty()){fail("empty encoded image");return result;}
-    uint64_t hash=14695981039346656037ull;
-    for(uint8_t byte:*input)hash=(hash^byte)*1099511628211ull;
+    uint64_t hash=precomputedHash?precomputedHash:sonyHeifFastHash64(input->data(),input->size());
     auto state=state_;
     // If clearing the bridge releases the final image, its destructor locks
     // State again. Declare this before lock so it is destroyed AFTER unlock.

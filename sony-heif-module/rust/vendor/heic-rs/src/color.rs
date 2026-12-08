@@ -24,8 +24,6 @@ mod fixed;
 mod kernel;
 mod source;
 
-use alloc::vec::Vec;
-
 use crate::error::{Error, Result};
 use crate::hevc::{ChromaFormat, Frame};
 use crate::image::{Image, PixelLayout, check_pixels};
@@ -183,8 +181,14 @@ fn bands<const N: usize, const BGR: bool, const WIDE: bool>(
     let scratch_len = kernel::scratch_len(src, mode);
     let small = u64::from(src.width()) * u64::from(src.height()) < PARALLEL_FLOOR_PIXELS;
     let threads = if small { Some(1) } else { threads };
-    parallel::for_each_band(out, w * N, ROWS_PER_BAND, threads, |y0, dst| {
-        let mut scratch: Vec<u16> = alloc::vec![0u16; scratch_len];
-        kernel::planes::<N, BGR, WIDE>(src, c, mode, &mut scratch, dst, y0);
-    });
+    parallel::for_each_band_init(
+        out,
+        w * N,
+        ROWS_PER_BAND,
+        threads,
+        || alloc::vec![0u16; scratch_len],
+        |scratch, y0, dst| {
+            kernel::planes::<N, BGR, WIDE>(src, c, mode, scratch, dst, y0);
+        },
+    );
 }

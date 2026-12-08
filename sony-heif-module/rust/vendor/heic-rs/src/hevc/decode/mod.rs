@@ -101,7 +101,7 @@ pub fn decode(sets: &ParameterSets, slices: &[&[u8]]) -> Result<Frame> {
     }
     deblock(&mut pic, &fi);
     sao(&mut pic, &fi);
-    Ok(crop(&pic, sps))
+    Ok(crop(pic, sps))
 }
 
 /// Derives the scaling factors in force for the picture, if any.
@@ -121,7 +121,7 @@ fn scaling_factors(
 }
 
 /// Applies the conformance window and packs the planes into a [`Frame`].
-fn crop(pic: &Picture, sps: &crate::hevc::ps::Sps) -> Frame {
+fn crop(pic: Picture, sps: &crate::hevc::ps::Sps) -> Frame {
     let [l, r, t, b] = sps.crop;
     let w = sps.width.saturating_sub(l + r).max(1);
     let h = sps.height.saturating_sub(t + b).max(1);
@@ -135,6 +135,30 @@ fn crop(pic: &Picture, sps: &crate::hevc::ps::Sps) -> Frame {
     } else {
         (w / sw, h / sh)
     };
+    if l == 0
+        && r == 0
+        && t == 0
+        && b == 0
+        && pic.y.stride == w
+        && pic.y.data.len() == w * h
+        && (cw == 0
+            || (pic.cb.stride == cw
+                && pic.cb.data.len() == cw * ch
+                && pic.cr.stride == cw
+                && pic.cr.data.len() == cw * ch))
+    {
+        return Frame {
+            width: w as u32,
+            height: h as u32,
+            bit_depth: sps.bit_depth_y,
+            chroma: ChromaFormat::from_idc(sps.chroma_array_type).unwrap_or(ChromaFormat::Monochrome),
+            y: pic.y.data,
+            cb: if cw == 0 { Vec::new() } else { pic.cb.data },
+            cr: if cw == 0 { Vec::new() } else { pic.cr.data },
+            y_stride: w as u32,
+            c_stride: cw as u32,
+        };
+    }
     let mut y = Vec::with_capacity(w * h);
     for j in 0..h {
         let o = (t + j) * pic.y.stride + l;
