@@ -1,4 +1,4 @@
-# Sony HEIF Entry (`0.3.0`)
+# Sony HEIF Entry (`0.3.1`)
 
 [简体中文](README.zh-CN.md)
 
@@ -15,12 +15,12 @@ A Zygisk module (API v4+, ARM64) that provides software decoding for Sony `.HIF`
 
 1. **PLT Hooks**: In the main process of target apps, installs a mandatory PLT hook on `libhwui.so`'s `createHeifDecoder()`, plus an **optional** Android 14+ (API 34+) PLT hook on `SkAndroidCodec::getGainmapAndroidCodec` when all required `libhwui.so` Skia symbols resolve via `dlsym` (silently degrading to Display P3 SDR otherwise). No `/system` files, properties, SELinux rules, or target APKs are modified.
 2. **Staged `ftyp` Probing**: Reads the 8-byte ISO BMFF box header first and, when valid, reads the full `ftyp` box (16–128 bytes) to detect Sony `heix` + `SHIF`. Ordinary phone HEIF/HEIC files (24/32-byte `ftyp`) remain within Android `BitmapFactory` `InputStream`'s rewind window and are handed back using the **original stock stream object** (`takeOriginalFromStart()`) to preserve CFI safety and native hardware decoding.
-3. **Display P3 & Hue-Preserving BT.2100 Tone Mapping (`0.2.3`–`0.3.0`)**:
+3. **Display P3 & Luminance-Driven BT.2100 Tone Mapping (`0.2.3`–`0.3.1`)**:
    - Uses Rust (`heic-rs`) compiled with Thin LTO (`codegen-units = 1`) and adaptive multi-core threading (up to 6 worker threads on 8-core ARM64 devices) to decode 60MP (`9504×6336`) Sony `.HIF` primaries into internal `RGB16` with zero-copy tile handoff and per-thread color scratch reuse.
    - Wide-gamut inputs (`HLG` or `BT.2020`/`Display P3` primaries) convert linear BT.2020→Display P3 and embed a standard 492-byte ICC v4.3 Display P3 profile into `HeifFrameInfo::mIccData`; standard sRGB `.HIF` files stay sRGB with empty `mIccData`.
-   - For HLG (`transfer == 18`), runs a dynamic-chunk parallel **ITU-R BT.2100 / BT.2408 hue-preserving transform** (`gamma = 1.15`, diffuse white `0.75 → 1.12` linear, LUT-accelerated C1 exponential shoulder above `0.72` scaled uniformly by peak channel `M = max(R, G, B)`) in-place during decode, eliminating per-pixel `expf()` and big.LITTLE stragglers. Scanline output uses bit-exact multiply/divide-free quantization with AArch64 NEON (`vld3q_u16`/`vst4_u8`) packing for `RGBA8888`/`BGRA8888` (~100 ms per 60MP image), alongside `RGB565` and `RGBA1010102`.
-4. **Dynamic Ultra HDR Gainmap & `BitmapRegionDecoder` Zoom Support (`0.2.0`–`0.3.0`)**:
-   - Parallel-downsamples HLG primaries (~1024–1280 px long edge; `1188×792` for 60MP) into a single-buffer uncompressed (zlib stored-block, slice-by-4 CRC32) **8-bit grayscale PNG** (`color_type = 0`, hitting Skia's `SkColorType::kGray_8` / `ALPHA_8` single-channel fast path, ~0.9 MB) where each pixel's gain equals the exact scalar highlight compression ratio `M / compressed`.
+   - For HLG (`transfer == 18`), runs a dynamic-chunk parallel **luminance-driven ITU-R BT.2100 / BT.2408 transform** (`gamma = 1.15`, diffuse white `0.75 → 1.12` linear, Display P3 linear luminance `Y`-driven C1 rational shoulder above `0.35`, plus constant-hue gamut projection toward neutral anchor `0.70 * y_out`) in-place during decode, avoiding both per-channel ACES hue shifts and `max(R,G,B)` complementary-color cutout halos (e.g., bright blue sky against orange foliage) while eliminating per-pixel `expf()` and big.LITTLE stragglers. Scanline output uses bit-exact multiply/divide-free quantization with AArch64 NEON (`vld3q_u16`/`vst4_u8`) packing for `RGBA8888`/`BGRA8888` (~100 ms per 60MP image), alongside `RGB565` and `RGBA1010102`.
+4. **Dynamic Ultra HDR Gainmap & `BitmapRegionDecoder` Zoom Support (`0.2.0`–`0.3.1`)**:
+   - Parallel-downsamples HLG primaries (~1024–1280 px long edge; `1188×792` for 60MP) into a single-buffer uncompressed (zlib stored-block, slice-by-4 CRC32) **8-bit grayscale PNG** (`color_type = 0`, hitting Skia's `SkColorType::kGray_8` / `ALPHA_8` single-channel fast path, ~0.9 MB) where each pixel's gain equals the exact post-gamut-map luminance ratio `Y_hdr / Y_sdr`.
    - Dynamically computes per-image `maxRatio` at the 99.9th percentile (capped at `4.0`, LUT-normalized across full `[0..255]`, and omitted below `1.25` so flat HLG images stay Display P3 SDR without triggering HDR headroom dimming).
    - Validates the stable Android 14–16 `SkGainmapInfo` prefix (`0x00..0x5B`) default fingerprint before writing metadata, never touching trailing version-specific fields.
    - Uses a process-wide **8-entry Gainmap LRU cache** (keyed by a single 4-lane 64-bit hash shared with `DecodeQueue`, including negative entries for omitted flat HLG photos) plus a lazy `DecodeQueue` fallback on cache miss, so `BitmapRegionDecoder::MakeFromStream` obtains the Gainmap immediately after `init()` and keeps zoomed tiles in HDR without re-decoding 60MP on warm hits.
@@ -31,7 +31,7 @@ A Zygisk module (API v4+, ARM64) that provides software decoding for Sony `.HIF`
 
 ## Installation & Rollback
 
-1. Flash `sony-heif-entry-0.3.0-arm64.zip` in Magisk or KernelSU (Zygisk enabled).
+1. Flash `sony-heif-entry-0.3.1-arm64.zip` in Magisk or KernelSU (Zygisk enabled).
 2. Reboot or restart target apps so new processes load the module.
 3. Optional verification via ADB:
    ```sh
@@ -56,7 +56,7 @@ A Zygisk module (API v4+, ARM64) that provides software decoding for Sony `.HIF`
    ```powershell
    .\build.ps1 -AndroidSdk "<path-to-android-sdk>" -RustToolchain "<path-to-rust-toolchain>"
    ```
-   Outputs are written to `build/` and `dist/sony-heif-entry-0.3.0-arm64.zip`.
+   Outputs are written to `build/` and `dist/sony-heif-entry-0.3.1-arm64.zip`.
 3. Run host Rust & C++ tests and verify ELF/ZIP integrity:
    ```powershell
    .\test.ps1 -RustToolchain "<path-to-rust-toolchain>"
@@ -65,7 +65,7 @@ A Zygisk module (API v4+, ARM64) that provides software decoding for Sony `.HIF`
 
 ### Key Files for Customization
 
-- **Tone Mapping, Gamut & Gainmap Generation**: `rust/src/lib.rs` (BT.2020→Display P3 matrix, BT.2100 `gamma=1.15` shoulder curve, dynamic p99.9 `maxRatio`, uncompressed 8-bit grayscale PNG Gainmap)
+- **Tone Mapping, Gamut & Gainmap Generation**: `rust/src/lib.rs` (BT.2020→Display P3 matrix, luminance-driven BT.2100 `gamma=1.15` C1 rational shoulder + constant-hue gamut anchor `0.70`, dynamic p99.9 `maxRatio`, uncompressed 8-bit grayscale PNG Gainmap)
 - **Display P3 ICC, `SkGainmapInfo` ABI & Gainmap LRU Cache**: `native/gainmap.h` & `native/gainmap.cpp`
 - **Target Apps**: `native/target_process.h` (main process names hooked on startup)
 - **Memory & Queue Limits**: `native/decode_queue.cpp` / `rust/src/lib.rs`

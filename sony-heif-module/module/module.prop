@@ -1,6 +1,6 @@
 id=sony_heif_entry
 name=Sony HEIF Entry (Display P3 + Ultra HDR)
-version=0.3.0
-versionCode=11
+version=0.3.1
+versionCode=12
 author=Local HEIF module project
 description=Sony heix/HIF software decoding with Display P3 ICC and optional Android 14+ Ultra HDR Gainmap injection for Gallery, WeChat, and Creators' App. ARM64; requires Zygisk API 4+.

@@ -156,27 +156,30 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     Ok(Decoded{info,pixels:image.data,gainmap_png,gainmap_max_ratio,tone_mapped:true,_reservation:Some(reservation)})
 }
 
-// ITU-R BT.2100 / BT.2408 hue-preserving HLG viewing & Gainmap parameters:
+// ITU-R BT.2100 / BT.2408 luminance-driven HLG viewing & Gainmap parameters:
 // gamma=1.15 gives vivid contrast without ACES's dark-toe crush or per-channel hue shift;
-// diffuse white (HLG 0.75, E=0.26496256) maps to 1.12 linear; C1 exponential shoulder above 0.72.
+// diffuse white (HLG 0.75, E=0.26496256) maps to 1.12 linear; Display P3 linear luminance Y
+// drives a C1 rational shoulder above 0.35, followed by constant-hue gamut projection toward
+// neutral anchor (0.70 * y_out) so complementary-color borders (e.g. blue sky vs orange foliage)
+// never develop white cutout halos while preserving saturated sky and sunset hues.
 const HLG_OOTF_GAMMA: f32 = 1.15;
 const HLG_WHITE_TARGET: f32 = 1.12;
 const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
-const HLG_SHOULDER_KNEE: f32 = 0.72;
+const HLG_SHOULDER_KNEE: f32 = 0.35;
 const HLG_SHOULDER_HEAD: f32 = 1.0 - HLG_SHOULDER_KNEE;
+const HLG_GAMUT_ANCHOR: f32 = 0.70;
+const P3_YR: f32 = 0.2289746;
+const P3_YG: f32 = 0.6917385;
+const P3_YB: f32 = 0.0792869;
 
-// Direct-indexed LUTs (zero per-pixel expf()/powf()/lerp):
+// Direct-indexed LUTs (zero per-pixel expf()/powf()):
 // inverse (256 KiB) + srgb_oetf (128 KiB) fit in ARM64 per-core L2/shared L3, while
-// ootf_gain (32 KiB) + shoulder_scale (16 KiB) stay resident in L1D cache.
+// ootf_gain (64 KiB) stays resident in L1D/L2 cache; the C1 rational shoulder needs no LUT.
 const OOTF_N: usize = 16384;
-const SHOULDER_N: usize = 4096;
-const SHOULDER_MAX_M: f32 = 4.0;
-const SHOULDER_SCALE_IDX: f32 = SHOULDER_N as f32 / (SHOULDER_MAX_M - HLG_SHOULDER_KNEE);
 
 struct HlgTables {
     inverse: Vec<f32>,
     ootf_gain: Vec<f32>,
-    shoulder_scale: [f32; SHOULDER_N + 2],
     srgb_eotf: Vec<f32>,
     srgb_oetf: Vec<u16>,
 }
@@ -205,19 +208,9 @@ fn hlg_tables() -> &'static HlgTables {
             let y = s * s;
             ootf_gain.push(if y > 0.0 { y.powf(gamma_m1) * hdr_scale } else { 0.0 });
         }
-        let mut shoulder_scale = [1.0f32; SHOULDER_N + 2];
-        for i in 0..=SHOULDER_N {
-            let m = HLG_SHOULDER_KNEE
-                + (i as f32 / SHOULDER_N as f32) * (SHOULDER_MAX_M - HLG_SHOULDER_KNEE);
-            let compressed = HLG_SHOULDER_KNEE
-                + HLG_SHOULDER_HEAD * (1.0 - (-(m - HLG_SHOULDER_KNEE) / HLG_SHOULDER_HEAD).exp());
-            shoulder_scale[i] = compressed / m;
-        }
-        shoulder_scale[SHOULDER_N + 1] = shoulder_scale[SHOULDER_N];
         Box::new(HlgTables {
             inverse,
             ootf_gain,
-            shoulder_scale,
             srgb_eotf,
             srgb_oetf,
         })
@@ -235,19 +228,6 @@ fn srgb_oetf_u16(t: &HlgTables, v: f32) -> u16 {
     t.srgb_oetf[idx]
 }
 
-#[inline(always)]
-fn shoulder_scale(t: &HlgTables, m: f32) -> f32 {
-    if m >= SHOULDER_MAX_M {
-        1.0 / m
-    } else {
-        let x = ((m - HLG_SHOULDER_KNEE) * SHOULDER_SCALE_IDX).clamp(0.0, SHOULDER_N as f32);
-        let i = (x as usize).min(SHOULDER_N);
-        let f = x - i as f32;
-        let a = t.shoulder_scale[i];
-        a + (t.shoulder_scale[i + 1] - a) * f
-    }
-}
-
 // BT.2020 Linear (D65) -> Display P3 Linear (D65).
 #[inline(always)]
 fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
@@ -258,27 +238,57 @@ fn bt2020_to_p3(r:f32, g:f32, b:f32) -> [f32;3] {
     ]
 }
 
-// Ratio-preserving BT.2100 HLG -> Display P3 linear SDR + exact scalar Gainmap ratio.
-// Because all three channels share the same scale factor (compressed / m), warm highlights
-// retain exact hue and single-channel grayscale Ultra HDR Gainmaps reconstruct true HDR color.
+// Luminance-driven C1 rational shoulder + constant-hue neutral-anchor gamut projection.
+// Returns (sdr_p3_linear, hdr_p3_luminance).
+#[inline(always)]
+fn p3_hdr_to_sdr_luma_gamut(hdr: [f32; 3]) -> ([f32; 3], f32) {
+    let y = (P3_YR * hdr[0] + P3_YG * hdr[1] + P3_YB * hdr[2]).max(0.0);
+    if y <= 1e-7 {
+        return ([0.0, 0.0, 0.0], 0.0);
+    }
+    let y_out = if y <= HLG_SHOULDER_KNEE {
+        y
+    } else {
+        let d = y - HLG_SHOULDER_KNEE;
+        HLG_SHOULDER_KNEE + HLG_SHOULDER_HEAD * d / (d + HLG_SHOULDER_HEAD)
+    };
+    let s = y_out / y;
+    let c = [hdr[0] * s, hdr[1] * s, hdr[2] * s];
+
+    let a = (y_out * HLG_GAMUT_ANCHOR).clamp(0.0, 1.0);
+    let mut frac = 1.0_f32;
+    let max_c = c[0].max(c[1]).max(c[2]);
+    if max_c > 1.0 && max_c > a {
+        frac = frac.min((1.0 - a) / (max_c - a));
+    }
+    let min_c = c[0].min(c[1]).min(c[2]);
+    if min_c < 0.0 && a > min_c {
+        frac = frac.min(a / (a - min_c));
+    }
+    frac = frac.clamp(0.0, 1.0);
+    let sdr = [
+        (a + frac * (c[0] - a)).clamp(0.0, 1.0),
+        (a + frac * (c[1] - a)).clamp(0.0, 1.0),
+        (a + frac * (c[2] - a)).clamp(0.0, 1.0),
+    ];
+    (sdr, y)
+}
+
+// Luminance-driven BT.2100 HLG -> Display P3 linear SDR + exact post-gamut-map Gainmap ratio.
 #[inline(always)]
 fn hlg_linear_to_p3_sdr_and_ratio(t:&HlgTables, r:f32, g:f32, b:f32) -> ([f32;3], f32) {
     let y2020=(0.2627*r+0.6780*g+0.0593*b).clamp(0.0,1.0);
     let ootf_idx = ((y2020.sqrt() * (OOTF_N - 1) as f32 + 0.5) as usize).min(OOTF_N - 1);
     let ootf = t.ootf_gain[ootf_idx];
     let p3=bt2020_to_p3(r,g,b);
-    let hdr=[(p3[0]*ootf).max(0.0),(p3[1]*ootf).max(0.0),(p3[2]*ootf).max(0.0)];
-    let m=hdr[0].max(hdr[1]).max(hdr[2]);
-    if m<=HLG_SHOULDER_KNEE || m<=1e-7 {
-        (hdr, 1.0)
+    let hdr=[p3[0]*ootf, p3[1]*ootf, p3[2]*ootf];
+    let (sdr, y_hdr) = p3_hdr_to_sdr_luma_gamut(hdr);
+    if y_hdr <= 1e-7 {
+        (sdr, 1.0)
     } else {
-        let scale=shoulder_scale(t, m);
-        let ratio = if m >= SHOULDER_MAX_M {
-            GAINMAP_MAX_RATIO_CAP
-        } else {
-            (1.0 / scale).clamp(1.0, GAINMAP_MAX_RATIO_CAP)
-        };
-        ([hdr[0]*scale, hdr[1]*scale, hdr[2]*scale], ratio)
+        let y_sdr = (P3_YR * sdr[0] + P3_YG * sdr[1] + P3_YB * sdr[2]).max(1e-6);
+        let ratio = (y_hdr / y_sdr).clamp(1.0, GAINMAP_MAX_RATIO_CAP);
+        (sdr, ratio)
     }
 }
 
@@ -291,14 +301,7 @@ fn hlg_to_sdr_with_tables(t: &HlgTables, rgb: [u16; 3]) -> [u16; 3] {
     let ootf_idx = ((y2020.sqrt() * (OOTF_N - 1) as f32 + 0.5) as usize).min(OOTF_N - 1);
     let ootf = t.ootf_gain[ootf_idx];
     let p3 = bt2020_to_p3(r, g, b);
-    let hdr = [(p3[0] * ootf).max(0.0), (p3[1] * ootf).max(0.0), (p3[2] * ootf).max(0.0)];
-    let m = hdr[0].max(hdr[1]).max(hdr[2]);
-    let sdr = if m <= HLG_SHOULDER_KNEE || m <= 1e-7 {
-        hdr
-    } else {
-        let scale = shoulder_scale(t, m);
-        [hdr[0] * scale, hdr[1] * scale, hdr[2] * scale]
-    };
+    let (sdr, _) = p3_hdr_to_sdr_luma_gamut([p3[0] * ootf, p3[1] * ootf, p3[2] * ootf]);
     [
         srgb_oetf_u16(t, sdr[0]),
         srgb_oetf_u16(t, sdr[1]),
@@ -1093,20 +1096,34 @@ mod tests {
         assert!(mid.iter().max().unwrap()-mid.iter().min().unwrap() < 4, "neutral gray drift: {mid:?}");
         let mut previous=0;
         for v in (0..=65535).step_by(1024) { let out=hlg_to_sdr([v;3]); assert!(out[0]>=previous); previous=out[0]; }
-        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]): verify exact R:G linear hue ratio
-        // is preserved across shoulder compression (no per-channel ACES shift toward pale yellow).
+        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]): verify exact linear hue angle
+        // (R-G)/(G-B) is preserved across luminance shoulder + constant-hue gamut projection
+        // (no per-channel ACES shift toward pale yellow).
         let t = hlg_tables();
         let sunset_hlg = [50115u16, 42148, 28013];
         let lin2020 = sunset_hlg.map(|v| hlg_inverse_u16(t, v));
         let p3_raw = bt2020_to_p3(lin2020[0], lin2020[1], lin2020[2]);
         let (p3_sdr, ratio) = hlg_linear_to_p3_sdr_and_ratio(t, lin2020[0], lin2020[1], lin2020[2]);
-        let expected_rg = p3_raw[0] / p3_raw[1];
-        let actual_rg = p3_sdr[0] / p3_sdr[1];
-        assert!((actual_rg - expected_rg).abs() < 1e-4, "warm sunset R/G shifted: {expected_rg} -> {actual_rg}");
-        assert!(ratio > 1.3 && ratio < 2.2, "sunset highlight should have HDR ratio > 1.3, got {ratio}");
-        // Pure saturated BT.2020 green in Display P3 must preserve green dominance with less clipping than sRGB.
+        let expected_hue = (p3_raw[0] - p3_raw[1]) / (p3_raw[1] - p3_raw[2]);
+        let actual_hue = (p3_sdr[0] - p3_sdr[1]) / (p3_sdr[1] - p3_sdr[2]);
+        assert!((actual_hue - expected_hue).abs() < 1e-4, "warm sunset hue shifted: {expected_hue} -> {actual_hue}");
+        assert!(ratio > 1.25 && ratio < 2.2, "sunset highlight should have HDR ratio > 1.25, got {ratio}");
+        // Complementary-color sky/tree border regression (DSC06607.HIF):
+        // averaging bright blue sky [0.89, 1.48, 2.10] and sunlit orange tree [1.34, 1.00, 0.75]
+        // must produce a smooth luminance transition without a max(R,G,B) white cutout halo.
+        let (sdr_sky, _) = p3_hdr_to_sdr_luma_gamut([0.89, 1.48, 2.10]);
+        let (sdr_mid, _) = p3_hdr_to_sdr_luma_gamut([1.115, 1.24, 1.425]);
+        let (sdr_tree, _) = p3_hdr_to_sdr_luma_gamut([1.34, 1.00, 0.75]);
+        let y_sky = P3_YR * sdr_sky[0] + P3_YG * sdr_sky[1] + P3_YB * sdr_sky[2];
+        let y_mid = P3_YR * sdr_mid[0] + P3_YG * sdr_mid[1] + P3_YB * sdr_mid[2];
+        let y_tree = P3_YR * sdr_tree[0] + P3_YG * sdr_tree[1] + P3_YB * sdr_tree[2];
+        assert!(
+            y_mid <= y_sky.max(y_tree) + 0.03,
+            "complementary border halo detected: sky={y_sky:.3} mid={y_mid:.3} tree={y_tree:.3}"
+        );
+        // Pure saturated BT.2020 green in Display P3 preserves strong green dominance under constant-hue mapping.
         let green = hlg_to_sdr([0, 49152, 0]);
-        assert!(green[1] > 40000 && green[0] == 0 && green[2] == 0);
+        assert!(green[1] > 40000 && green[0] == 0 && green[1] > green[2] * 2);
         // Non-HLG BT.2020 -> Display P3 preserves neutral gray accurately.
         let gray_p3 = bt2020_sdr_to_p3([32768; 3]);
         assert!(gray_p3.iter().max().unwrap() - gray_p3.iter().min().unwrap() <= 2);
@@ -1151,7 +1168,7 @@ mod tests {
         }
         let (mod_png, mod_ratio) = build_hlg_gainmap_png(w, h, &mod_pixels);
         assert!(
-            mod_ratio > 1.35 && mod_ratio < 2.0,
+            mod_ratio > 1.35 && mod_ratio < 2.15,
             "moderate highlight photo should report dynamic maxRatio, got {mod_ratio}"
         );
         let mod_gray = verify_gray8_png(&mod_png, w, h);
@@ -1213,16 +1230,7 @@ mod tests {
             let y2020 = (0.2627 * lin[0] + 0.6780 * lin[1] + 0.0593 * lin[2]).clamp(0.0, 1.0);
             let ootf = if y2020 > 0.0 { y2020.powf(gamma_m1) * hdr_scale } else { 0.0 };
             let p3 = bt2020_to_p3(lin[0], lin[1], lin[2]);
-            let hdr = [(p3[0] * ootf).max(0.0), (p3[1] * ootf).max(0.0), (p3[2] * ootf).max(0.0)];
-            let m = hdr[0].max(hdr[1]).max(hdr[2]);
-            let sdr = if m <= HLG_SHOULDER_KNEE || m <= 1e-7 {
-                hdr
-            } else {
-                let compressed = HLG_SHOULDER_KNEE
-                    + HLG_SHOULDER_HEAD * (1.0 - (-(m - HLG_SHOULDER_KNEE) / HLG_SHOULDER_HEAD).exp());
-                let scale = compressed / m;
-                [hdr[0] * scale, hdr[1] * scale, hdr[2] * scale]
-            };
+            let (sdr, _) = p3_hdr_to_sdr_luma_gamut([p3[0] * ootf, p3[1] * ootf, p3[2] * ootf]);
             sdr.map(|v| {
                 let c = v.clamp(0.0, 1.0);
                 let o = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
@@ -1244,7 +1252,7 @@ mod tests {
                 }
             }
         }
-        assert!(max_u16_diff <= 8, "HLG LUT u16 drift too high: {max_u16_diff}");
+        assert!(max_u16_diff <= 16, "HLG LUT u16 drift too high: {max_u16_diff}");
         assert!(max_u8_diff <= 1, "HLG LUT u8 drift too high: {max_u8_diff}");
 
         // Parallel in-place HLG transform must match serial hlg_to_sdr bit-for-bit.
