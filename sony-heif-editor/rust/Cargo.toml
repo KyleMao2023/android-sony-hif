@@ -1,0 +1,17 @@
+[package]
+name = "sony_editor_codec"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+heic-rs = { path = "../../sony-heif-module/rust/vendor/heic-rs", default-features = false, features = ["std", "parallel"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
