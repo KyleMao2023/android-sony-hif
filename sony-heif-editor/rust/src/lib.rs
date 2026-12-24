@@ -15,6 +15,7 @@ pub const MAX_PIXELS: u64 = 80_000_000;
 const MAX_TILE_PIXELS: u64 = 16_000_000;
 const MAX_TILE_COUNT: usize = 64;
 const MAX_THUMB_PIXELS: u64 = 4_000_000;
+const MAX_SINGLE_ITEM_CTB_PADDING: u32 = 64;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -57,6 +58,28 @@ fn check_coded_size(width: u32, height: u32, total: &mut u64) -> Result<(), Stri
     Ok(())
 }
 
+fn validate_declared_vs_sps(
+    declared: (u32, u32),
+    actual: (u32, u32),
+    is_grid: bool,
+) -> Result<(), String> {
+    if is_grid {
+        if declared != actual {
+            return Err("SPS and tile size differ".into());
+        }
+        return Ok(());
+    }
+    if declared.0 == 0 || declared.1 == 0 || declared.0 > actual.0 || declared.1 > actual.1 {
+        return Err("SPS and primary size differ".into());
+    }
+    if (actual.0 - declared.0) >= MAX_SINGLE_ITEM_CTB_PADDING
+        || (actual.1 - declared.1) >= MAX_SINGLE_ITEM_CTB_PADDING
+    {
+        return Err("SPS padding exceeds CTB bound".into());
+    }
+    Ok(())
+}
+
 fn preflight_tiles(ctx: &Context<'_>, p: &heic_rs::ImageInfo) -> Result<(), String> {
     if u64::from(p.coded_width) * u64::from(p.coded_height) > MAX_PIXELS {
         return Err("coded output pixel limit".into());
@@ -90,9 +113,7 @@ fn preflight_tiles(ctx: &Context<'_>, p: &heic_rs::ImageInfo) -> Result<(), Stri
             return Err("unsupported coded pixel format".into());
         }
         let declared = ctx.coded_size(id, &props).map_err(|e| e.to_string())?;
-        if declared != (actual.width, actual.height) {
-            return Err("SPS and tile size differ".into());
-        }
+        validate_declared_vs_sps(declared, (actual.width, actual.height), derivation.is_some())?;
         if (p.bit_depth, p.chroma) != (actual.bit_depth, actual.chroma) {
             return Err("SPS and primary pixel format differ".into());
         }
@@ -220,8 +241,22 @@ pub fn decode_thumbnail_rgba8(bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)
     if params.is_empty() {
         return Ok(None);
     }
-    let frame = heic_rs::hevc::decode_still(&params, &nals).map_err(|e| e.to_string())?;
+    let (sps_w, sps_h, actual) =
+        heic_rs::hevc::preflight_still(&params, &nals).map_err(|e| e.to_string())?;
+    if u64::from(sps_w) * u64::from(sps_h) > MAX_THUMB_PIXELS {
+        return Ok(None);
+    }
+    validate_declared_vs_sps((cw, ch), (actual.width, actual.height), false)?;
+    let mut frame = heic_rs::hevc::decode_still(&params, &nals).map_err(|e| e.to_string())?;
     frame.validate().map_err(|e| e.to_string())?;
+    if cw > frame.width || ch > frame.height {
+        return Err("thumbnail ispe dimensions exceed decoded picture".into());
+    }
+    if (frame.width, frame.height) != (cw, ch) {
+        frame.width = cw;
+        frame.height = ch;
+        frame.validate().map_err(|e| e.to_string())?;
+    }
     let primary_nclx = encoded_color(&ctx).unwrap_or_default();
     let nclx = props.nclx.unwrap_or(primary_nclx);
     let mut img = heic_rs::color::convert(
@@ -603,14 +638,118 @@ mod tests {
     }
 
     #[test]
+    fn validates_declared_size_against_sps_for_grid_and_single_items() {
+        assert!(validate_declared_vs_sps((320, 212), (320, 212), false).is_ok());
+        assert!(validate_declared_vs_sps((320, 212), (320, 256), false).is_ok());
+        assert!(validate_declared_vs_sps((1616, 1080), (1664, 1088), false).is_ok());
+        assert!(validate_declared_vs_sps((100, 100), (163, 163), false).is_ok());
+
+        assert!(validate_declared_vs_sps((0, 212), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((321, 212), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((320, 257), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((320, 192), (320, 256), false).is_err());
+
+        assert!(validate_declared_vs_sps((3200, 2112), (3200, 2112), true).is_ok());
+        assert!(validate_declared_vs_sps((3192, 2112), (3200, 2112), true).is_err());
+    }
+
+    #[test]
+    fn decodes_single_item_ctb_padded_hif_and_rejects_invalid_bounds() {
+        for (name, exp_w, exp_h, exp_chroma, exp_thumb) in [
+            ("HEIF_THUMBNAIL_1_DSC06963.HIF.bin", 320u32, 212u32, 1u32, None),
+            ("HEIF_THUMBNAIL_2_DSC06959.HIF.bin", 212u32, 320u32, 1u32, None),
+            (
+                "HEIF_SCREENNAIL_1_DSC06949.HIF.bin",
+                1080u32,
+                1616u32,
+                2u32,
+                Some((212u32, 320u32)),
+            ),
+            (
+                "HEIF_SCREENNAIL_2_DSC06948.HIF.bin",
+                1616u32,
+                1080u32,
+                2u32,
+                Some((320u32, 212u32)),
+            ),
+        ] {
+            let bytes = std::fs::read(sample_path(name)).expect("preview sample required");
+            let info = probe_bytes(&bytes).expect("must probe CTB-padded single-item HIF");
+            assert_eq!((info.width, info.height), (exp_w, exp_h));
+            assert_eq!(info.bit_depth, 10);
+            assert_eq!(info.chroma, exp_chroma);
+            assert_eq!(info.is_hlg, 1);
+            assert_eq!(info.primaries, PRIMARIES_BT2020);
+            assert_eq!((info.grid_rows, info.grid_columns), (1, 1));
+
+            let decoded = decode_raw(&bytes).expect("must decode CTB-padded single-item HIF");
+            assert_eq!(decoded.rgb16.len(), (exp_w as usize) * (exp_h as usize) * 6);
+
+            let thumb = decode_thumbnail_rgba8(&bytes).expect("thumbnail decode must succeed");
+            match exp_thumb {
+                Some((tw, th)) => {
+                    let (got_w, got_h, rgba) = thumb.expect("embedded thumbnail expected");
+                    assert_eq!((got_w, got_h), (tw, th), "cropped thumbnail size mismatch for {name}");
+                    assert_eq!(rgba.len(), (tw as usize) * (th as usize) * 4);
+                }
+                None => assert!(thumb.is_none()),
+            }
+        }
+
+        // Negative real-sample checks on HEIF_THUMBNAIL_1 (SPS 320x256, ispe 320x212):
+        let base = std::fs::read(sample_path("HEIF_THUMBNAIL_1_DSC06963.HIF.bin")).unwrap();
+        let needle = [
+            b'i', b's', b'p', b'e', 0, 0, 0, 0,
+            0x00, 0x00, 0x01, 0x40, // 320
+            0x00, 0x00, 0x00, 0xd4, // 212
+        ];
+        let pos = base
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("thumbnail ispe box");
+
+        let mut oversized = base.clone();
+        oversized[pos + 8..pos + 12].copy_from_slice(&321u32.to_be_bytes());
+        assert!(probe_bytes(&oversized).is_err());
+
+        let mut overpadded = base.clone();
+        overpadded[pos + 12..pos + 16].copy_from_slice(&192u32.to_be_bytes());
+        assert_eq!(probe_bytes(&overpadded).unwrap_err(), "SPS padding exceeds CTB bound");
+
+        // Grid tile padding must remain rejected even when < 64 px.
+        let mut grid = std::fs::read(sample_path("hif422.HIF")).unwrap();
+        let tile_needle = [
+            b'i', b's', b'p', b'e', 0, 0, 0, 0,
+            0x00, 0x00, 0x0c, 0x80, // 3200
+            0x00, 0x00, 0x08, 0x40, // 2112
+        ];
+        let tile_pos = grid
+            .windows(tile_needle.len())
+            .position(|w| w == tile_needle)
+            .expect("grid tile ispe box");
+        grid[tile_pos + 8..tile_pos + 12].copy_from_slice(&3192u32.to_be_bytes());
+        assert_eq!(probe_bytes(&grid).unwrap_err(), "SPS and tile size differ");
+    }
+
+    #[test]
     fn thumbnail_decode_works_when_present() {
         let bytes = std::fs::read(sample_path("hif422hlg.HIF")).unwrap();
+        let ctx = Context::open(&bytes).unwrap();
         let info = probe_bytes(&bytes).unwrap();
         let thumb = decode_thumbnail_rgba8(&bytes).unwrap();
         if info.has_thumbnail != 0 {
+            let thmb_id = find_thumbnail_item(&ctx).unwrap();
+            let props = ctx.props(thmb_id).unwrap();
+            let (cw, ch) = ctx.coded_size(thmb_id, &props).unwrap();
+            let (exp_w, exp_h) =
+                heic_rs::transform::transformed_size(cw, ch, &props.transforms).unwrap();
             let (tw, th, rgba) = thumb.expect("has_thumbnail=1 should yield RGBA8");
-            assert!(tw > 0 && th > 0);
+            assert_eq!((tw, th), (exp_w, exp_h), "embedded thumbnail must be cropped to ispe");
             assert_eq!(rgba.len(), (tw as usize) * (th as usize) * 4);
+            // Verify last row is not uniform CTB padding.
+            let last_row = &rgba[((th as usize - 1) * (tw as usize) * 4)..];
+            let first_px = &last_row[0..4];
+            assert!(last_row.chunks_exact(4).any(|px| px != first_px));
         }
     }
 }

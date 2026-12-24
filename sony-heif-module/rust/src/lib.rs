@@ -22,15 +22,21 @@ pub const PRIMARIES_BT2020: u32 = 9;
 pub const PRIMARIES_DISPLAY_P3: u32 = 12;
 pub const GAINMAP_MAX_RATIO_CAP: f32 = 4.0;
 pub const GAINMAP_MIN_RATIO_THRESHOLD: f32 = 1.25;
+pub const GAINMAP_MIN_LONG_EDGE: u32 = 512;
 
 pub fn uses_display_p3(info: &HifInfo) -> bool {
     info.hlg != 0 || info.primaries == PRIMARIES_BT2020 || info.primaries == PRIMARIES_DISPLAY_P3
+}
+
+pub fn should_generate_gainmap(info: &HifInfo) -> bool {
+    info.hlg != 0 && info.width.max(info.height) > GAINMAP_MIN_LONG_EDGE
 }
 
 pub const MAX_INPUT: usize = 128 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 80_000_000;
 const MAX_TILE_PIXELS:u64=16_000_000;
 const MAX_TILE_COUNT:usize=64;
+const MAX_SINGLE_ITEM_CTB_PADDING: u32 = 64;
 
 // This reservation survives decoding and is released only with the RGB16 buffer.
 // Admission fails immediately, so one live decoder cannot deadlock another.
@@ -51,6 +57,24 @@ fn check_coded_size(width:u32,height:u32,total:&mut u64)->Result<(),String>{
     }
     *total=total.checked_add(pixels).ok_or("tile pixel overflow")?;
     if *total>MAX_PIXELS {return Err("total coded tile pixel limit".into());}
+    Ok(())
+}
+
+fn validate_declared_vs_sps(declared: (u32, u32), actual: (u32, u32), is_grid: bool) -> Result<(), String> {
+    if is_grid {
+        if declared != actual {
+            return Err("SPS and tile size differ".into());
+        }
+        return Ok(());
+    }
+    if declared.0 == 0 || declared.1 == 0 || declared.0 > actual.0 || declared.1 > actual.1 {
+        return Err("SPS and primary size differ".into());
+    }
+    if (actual.0 - declared.0) >= MAX_SINGLE_ITEM_CTB_PADDING
+        || (actual.1 - declared.1) >= MAX_SINGLE_ITEM_CTB_PADDING
+    {
+        return Err("SPS padding exceeds CTB bound".into());
+    }
     Ok(())
 }
 
@@ -75,7 +99,7 @@ fn preflight_tiles(ctx:&Context<'_>,p:&heic_rs::ImageInfo)->Result<(),String>{
             return Err("unsupported coded pixel format".into());
         }
         let declared=ctx.coded_size(id,&props).map_err(|e|e.to_string())?;
-        if declared!=(actual.width,actual.height) {return Err("SPS and tile size differ".into());}
+        validate_declared_vs_sps(declared, (actual.width, actual.height), derivation.is_some())?;
         if (p.bit_depth,p.chroma)!=(actual.bit_depth,actual.chroma) {return Err("SPS and primary pixel format differ".into());}
         let key=(actual.width,actual.height,actual.bit_depth,actual.chroma);
         if first.is_some_and(|v|v!=key) {return Err("inconsistent tile geometry or format".into());}
@@ -144,7 +168,11 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     let mut image=heic_rs::decode(bytes,&options).map_err(|e|e.to_string())?;
     if (image.width,image.height)!=(info.width,info.height) { return Err("decoded dimensions differ from metadata".into()); }
     let (gainmap_png, gainmap_max_ratio) = if info.hlg != 0 {
-        let gm = build_hlg_gainmap_png_with_threads(info.width, info.height, &image.data, threads);
+        let gm = if should_generate_gainmap(&info) {
+            build_hlg_gainmap_png_with_threads(info.width, info.height, &image.data, threads)
+        } else {
+            (Vec::new(), 1.0)
+        };
         transform_hlg_to_p3_in_place(&mut image.data, threads);
         gm
     } else if info.primaries == PRIMARIES_BT2020 {
@@ -1002,6 +1030,144 @@ mod tests {
     #[test]
     fn malformed_input_is_an_error() {
         assert!(probe_bytes(b"not a HEIF image").is_err());
+    }
+
+    #[test]
+    fn validates_declared_size_against_sps_for_grid_and_single_items() {
+        // Single-item CTB-padded previews (no HEVC conformance crop window):
+        assert!(validate_declared_vs_sps((320, 212), (320, 212), false).is_ok());
+        assert!(validate_declared_vs_sps((320, 212), (320, 256), false).is_ok());
+        assert!(validate_declared_vs_sps((1616, 1080), (1664, 1088), false).is_ok());
+        assert!(validate_declared_vs_sps((100, 100), (163, 163), false).is_ok());
+
+        // Single-item negative bounds: zero, ispe > SPS, or padding >= 64 (max HEVC CTB size).
+        assert!(validate_declared_vs_sps((0, 212), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((320, 0), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((321, 212), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((320, 257), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((320, 192), (320, 256), false).is_err());
+        assert!(validate_declared_vs_sps((256, 212), (320, 256), false).is_err());
+
+        // Grid tiles must remain strictly equal to SPS dimensions.
+        assert!(validate_declared_vs_sps((3200, 2112), (3200, 2112), true).is_ok());
+        assert!(validate_declared_vs_sps((3192, 2112), (3200, 2112), true).is_err());
+        assert!(validate_declared_vs_sps((3200, 2104), (3200, 2112), true).is_err());
+
+        // Small HLG thumbnails skip Gainmap generation while staying Display P3; screennails/primaries keep Gainmap.
+        let thumb_land = HifInfo { width: 320, height: 212, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() };
+        let thumb_port = HifInfo { width: 212, height: 320, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() };
+        let at_limit = HifInfo { width: 512, height: 340, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() };
+        let above_limit = HifInfo { width: 513, height: 340, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() };
+        let screennail = HifInfo { width: 1080, height: 1616, hlg: 1, primaries: PRIMARIES_BT2020, ..Default::default() };
+        let sdr_screennail = HifInfo { width: 1616, height: 1080, hlg: 0, primaries: PRIMARIES_BT709, ..Default::default() };
+        assert!(uses_display_p3(&thumb_land) && !should_generate_gainmap(&thumb_land));
+        assert!(uses_display_p3(&thumb_port) && !should_generate_gainmap(&thumb_port));
+        assert!(!should_generate_gainmap(&at_limit));
+        assert!(should_generate_gainmap(&above_limit));
+        assert!(uses_display_p3(&screennail) && should_generate_gainmap(&screennail));
+        assert!(!uses_display_p3(&sdr_screennail) && !should_generate_gainmap(&sdr_screennail));
+    }
+
+    #[test]
+    fn rejects_grid_tile_ispe_padding_even_within_ctb_bound() {
+        let mut bytes = std::fs::read(sample_path("hif422.HIF")).unwrap();
+        let needle = [
+            b'i', b's', b'p', b'e', 0, 0, 0, 0,
+            0x00, 0x00, 0x0c, 0x80, // 3200
+            0x00, 0x00, 0x08, 0x40, // 2112
+        ];
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("grid tile 3200x2112 ispe box");
+        // Shrink tile ispe width by 8 px (< 64): must still fail for grid tiles.
+        bytes[pos + 8..pos + 12].copy_from_slice(&3192u32.to_be_bytes());
+        assert_eq!(probe_bytes(&bytes).unwrap_err(), "SPS and tile size differ");
+    }
+
+    #[test]
+    fn decodes_creators_preview_samples_cropped_rotated_and_color_mapped() {
+        let cases = [
+            ("HEIF_THUMBNAIL_1_DSC06963.HIF.bin", 320u32, 212u32, 1u32, false),
+            ("HEIF_THUMBNAIL_2_DSC06959.HIF.bin", 212u32, 320u32, 1u32, false),
+            ("HEIF_SCREENNAIL_1_DSC06949.HIF.bin", 1080u32, 1616u32, 2u32, true),
+            ("HEIF_SCREENNAIL_2_DSC06948.HIF.bin", 1616u32, 1080u32, 2u32, true),
+        ];
+        for (name, exp_w, exp_h, exp_chroma, allow_gainmap) in cases {
+            let bytes = std::fs::read(sample_path(name)).expect("Creators preview sample required");
+            let probed = probe_bytes(&bytes).expect("must probe CTB-padded Sony preview");
+            assert_eq!(
+                probed,
+                HifInfo {
+                    width: exp_w,
+                    height: exp_h,
+                    bit_depth: 10,
+                    chroma: exp_chroma,
+                    hlg: 1,
+                    primaries: PRIMARIES_BT2020,
+                    grid_rows: 1,
+                    grid_columns: 1,
+                    tile_width: exp_w,
+                    tile_height: exp_h,
+                },
+                "unexpected probe metadata for {name}"
+            );
+            let decoded = decode_bytes(&bytes).expect("must decode CTB-padded Sony preview");
+            assert_eq!(decoded.info, probed);
+            assert_eq!(decoded.pixels.len(), (exp_w as usize) * (exp_h as usize) * 6);
+            assert!(uses_display_p3(&decoded.info));
+
+            // Verify scanline packing across first and last rows and ensure the cropped bottom/right edge
+            // contains real image variation rather than solid (16,16,16) CTB video-black padding.
+            let mut row_rgba = vec![0u8; (exp_w as usize) * 4];
+            write_row(&decoded, 0, 1, &mut row_rgba).unwrap();
+            write_row(&decoded, exp_h - 1, 1, &mut row_rgba).unwrap();
+            let first_px = &row_rgba[0..4];
+            assert!(
+                row_rgba.chunks_exact(4).any(|px| px != first_px),
+                "last row of {name} looks like uniform solid padding: {first_px:?}"
+            );
+
+            if !allow_gainmap {
+                assert!(decoded.gainmap_png.is_empty(), "{name} thumbnail must skip Gainmap");
+                assert_eq!(decoded.gainmap_max_ratio, 1.0);
+            } else if !decoded.gainmap_png.is_empty() {
+                let (gw, gh, _) = gainmap_dimensions(exp_w, exp_h);
+                verify_gray8_png(&decoded.gainmap_png, gw, gh);
+                assert!(
+                    (GAINMAP_MIN_RATIO_THRESHOLD..=GAINMAP_MAX_RATIO_CAP)
+                        .contains(&decoded.gainmap_max_ratio),
+                    "unexpected gainmap ratio for {name}: {}",
+                    decoded.gainmap_max_ratio
+                );
+            }
+        }
+
+        // Negative real-sample checks on HEIF_THUMBNAIL_1 (coded SPS 320x256, ispe 320x212):
+        let base = std::fs::read(sample_path("HEIF_THUMBNAIL_1_DSC06963.HIF.bin")).unwrap();
+        let needle = [
+            b'i', b's', b'p', b'e', 0, 0, 0, 0,
+            0x00, 0x00, 0x01, 0x40, // 320
+            0x00, 0x00, 0x00, 0xd4, // 212
+        ];
+        let pos = base
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("thumbnail 320x212 ispe box");
+
+        // 1. ispe > SPS (321x212) must be rejected by both probe_bytes and heic_rs::decode.
+        let mut oversized = base.clone();
+        oversized[pos + 8..pos + 12].copy_from_slice(&321u32.to_be_bytes());
+        assert!(probe_bytes(&oversized).is_err());
+        let opts = heic_rs::DecodeOptions::default()
+            .with_layout(heic_rs::PixelLayout::Rgb16)
+            .with_alpha(false);
+        assert!(heic_rs::decode(&oversized, &opts).is_err());
+
+        // 2. Padding == 64 (ispe 320x192 vs SPS 320x256) must be rejected by probe_bytes.
+        let mut overpadded = base.clone();
+        overpadded[pos + 12..pos + 16].copy_from_slice(&192u32.to_be_bytes());
+        assert_eq!(probe_bytes(&overpadded).unwrap_err(), "SPS padding exceeds CTB bound");
     }
 
     #[test]

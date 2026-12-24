@@ -1,5 +1,6 @@
 package com.sonyheif.editor.ui.editor
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,15 +20,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.RotateRight
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Flip
-import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -36,13 +48,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.sonyheif.editor.model.AspectRatioPreset
 import com.sonyheif.editor.model.EditParams
 import com.sonyheif.editor.model.HslAdjustment
 import com.sonyheif.editor.model.PhotoMetadata
 import com.sonyheif.editor.model.ToneMappingMode
-import com.sonyheif.editor.ui.theme.StudioColors
 import java.util.Locale
 
 private val HSL_BAND_COLORS = listOf(
@@ -56,6 +70,15 @@ private val HSL_BAND_COLORS = listOf(
     "品" to Color(0xFFEC4899),
 )
 
+private fun EditorTab.icon(): ImageVector = when (this) {
+    EditorTab.CROP -> Icons.Rounded.Crop
+    EditorTab.LIGHT -> Icons.Rounded.Tune
+    EditorTab.COLOR -> Icons.Rounded.Palette
+    EditorTab.CURVE -> Icons.AutoMirrored.Rounded.ShowChart
+    EditorTab.HSL -> Icons.Rounded.ColorLens
+    EditorTab.RENDER -> Icons.Rounded.AutoAwesome
+}
+
 @Composable
 fun EditorToolBarAndPanel(
     state: EditorUiState,
@@ -64,71 +87,114 @@ fun EditorToolBarAndPanel(
     onPickCubeLut: () -> Unit,
     viewModel: EditorViewModel,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(StudioColors.Surface)
-            .border(1.dp, StudioColors.CardBorder),
-    ) {
-        // Active panel content
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(210.dp),
-        ) {
-            when (state.activeTab) {
-                EditorTab.CROP -> CropPanel(
-                    params = state.params,
-                    meta = state.metadata,
-                    selectedAspect = selectedAspect,
-                    onSelectAspect = onSelectAspect,
-                    viewModel = viewModel,
-                )
-                EditorTab.LIGHT -> LightPanel(state.params, viewModel)
-                EditorTab.COLOR -> ColorPanel(state.params, viewModel)
-                EditorTab.CURVE -> CurveEditorPanel(
-                    curves = state.params.curves,
-                    onCurvesChange = { nextCurves ->
-                        viewModel.updateParamsLive { it.copy(curves = nextCurves) }
-                    },
-                    onCurvesCommit = { viewModel.commitHistoryStep("调整曲线") },
-                )
-                EditorTab.HSL -> HslPanel(
-                    params = state.params,
-                    selectedBand = state.selectedHslBand,
-                    onSelectBand = viewModel::setSelectedHslBand,
-                    viewModel = viewModel,
-                )
-                EditorTab.RENDER -> RenderPanel(
-                    state = state,
-                    onPickCubeLut = onPickCubeLut,
-                    viewModel = viewModel,
-                )
-            }
-        }
+    val colors = MaterialTheme.colorScheme
+    val panelHeight = (LocalConfiguration.current.screenHeightDp * 0.34f).coerceIn(260f, 336f).dp
 
-        // Bottom tab bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF0E1015))
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            EditorTab.entries.forEach { tab ->
-                val selected = tab == state.activeTab
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        color = colors.surfaceContainerLow,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Subtle top sheet handle
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) StudioColors.Accent.copy(alpha = 0.18f) else Color.Transparent)
-                        .clickable { viewModel.setActiveTab(tab) }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = tab.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) StudioColors.Accent else StudioColors.TextSecondary,
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(CircleShape)
+                        .background(colors.outlineVariant),
+                )
+            }
+
+            // Active panel content
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(panelHeight),
+            ) {
+                when (state.activeTab) {
+                    EditorTab.CROP -> CropPanel(
+                        params = state.params,
+                        meta = state.metadata,
+                        selectedAspect = selectedAspect,
+                        onSelectAspect = onSelectAspect,
+                        viewModel = viewModel,
                     )
+                    EditorTab.LIGHT -> LightPanel(state.params, viewModel)
+                    EditorTab.COLOR -> ColorPanel(state.params, viewModel)
+                    EditorTab.CURVE -> CurveEditorPanel(
+                        curves = state.params.curves,
+                        onCurvesChange = { nextCurves ->
+                            viewModel.updateParamsLive { it.copy(curves = nextCurves) }
+                        },
+                        onCurvesCommit = { viewModel.commitHistoryStep("调整曲线") },
+                    )
+                    EditorTab.HSL -> HslPanel(
+                        params = state.params,
+                        selectedBand = state.selectedHslBand,
+                        onSelectBand = viewModel::setSelectedHslBand,
+                        viewModel = viewModel,
+                    )
+                    EditorTab.RENDER -> RenderPanel(
+                        state = state,
+                        onPickCubeLut = onPickCubeLut,
+                        viewModel = viewModel,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.6f))
+
+            // Material 3 NavigationBar-style icon + pill-indicator tool bar
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.surfaceContainer,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    EditorTab.entries.forEach { tab ->
+                        val selected = tab == state.activeTab
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { viewModel.setActiveTab(tab) }
+                                .padding(vertical = 3.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 52.dp, height = 28.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) colors.primaryContainer else Color.Transparent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon(),
+                                    contentDescription = tab.label,
+                                    tint = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) colors.primary else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -143,6 +209,7 @@ private fun CropPanel(
     onSelectAspect: (AspectRatioPreset) -> Unit,
     viewModel: EditorViewModel,
 ) {
+    val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -158,51 +225,56 @@ private fun CropPanel(
         ) {
             AspectRatioPreset.entries.forEach { preset ->
                 val active = preset == selectedAspect
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) StudioColors.Accent else StudioColors.SurfaceElevated)
-                        .clickable {
-                            onSelectAspect(preset)
-                            val m = meta ?: return@clickable
-                            val ratio = when (preset) {
-                                AspectRatioPreset.FREE -> null
-                                AspectRatioPreset.ORIGINAL -> {
-                                    val rw = if (params.rotQuarter and 1 != 0) m.height else m.width
-                                    val rh = if (params.rotQuarter and 1 != 0) m.width else m.height
-                                    rw.toFloat() / rh.coerceAtLeast(1)
-                                }
-                                else -> preset.ratio
+                FilterChip(
+                    selected = active,
+                    onClick = {
+                        onSelectAspect(preset)
+                        val m = meta ?: return@FilterChip
+                        val ratio = when (preset) {
+                            AspectRatioPreset.FREE -> null
+                            AspectRatioPreset.ORIGINAL -> {
+                                val rw = if (params.rotQuarter and 1 != 0) m.height else m.width
+                                val rh = if (params.rotQuarter and 1 != 0) m.width else m.height
+                                rw.toFloat() / rh.coerceAtLeast(1)
                             }
-                            if (ratio == null) {
-                                viewModel.updateParamsLive {
-                                    it.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
-                                }
-                            } else {
-                                val box = fitCropToAspect(m.width, m.height, params.rotQuarter, ratio)
-                                viewModel.updateParamsLive {
-                                    it.copy(
-                                        cropLeft = box[0],
-                                        cropTop = box[1],
-                                        cropRight = box[2],
-                                        cropBottom = box[3],
-                                    )
-                                }
-                            }
-                            viewModel.commitHistoryStep("裁剪比例: ${preset.label}")
+                            else -> preset.ratio
                         }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = preset.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (active) Color.White else StudioColors.TextSecondary,
-                    )
-                }
+                        if (ratio == null) {
+                            viewModel.updateParamsLive {
+                                it.copy(cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f)
+                            }
+                        } else {
+                            val box = fitCropToAspect(m.width, m.height, params.rotQuarter, ratio)
+                            viewModel.updateParamsLive {
+                                it.copy(
+                                    cropLeft = box[0],
+                                    cropTop = box[1],
+                                    cropRight = box[2],
+                                    cropBottom = box[3],
+                                )
+                            }
+                        }
+                        viewModel.commitHistoryStep("裁剪比例: ${preset.label}")
+                    },
+                    label = { Text(preset.label, style = MaterialTheme.typography.labelMedium) },
+                    shape = CircleShape,
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        labelColor = colors.onSurfaceVariant,
+                        selectedContainerColor = colors.primaryContainer,
+                        selectedLabelColor = colors.onPrimaryContainer,
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = active,
+                        borderColor = colors.outlineVariant,
+                        selectedBorderColor = colors.primary.copy(alpha = 0.65f),
+                    ),
+                )
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         PrecisionSlider(
             label = "水平校正",
@@ -214,32 +286,40 @@ private fun CropPanel(
             onValueChangeFinished = { viewModel.commitHistoryStep("水平校正") },
         )
 
+        Spacer(Modifier.height(4.dp))
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = {
                     viewModel.updateParamsLive { it.copy(rotQuarter = (it.rotQuarter + 1) % 4) }
                     viewModel.commitHistoryStep("旋转 90°")
                 },
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.TextPrimary),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                ),
             ) {
-                Icon(Icons.Rounded.RotateRight, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Rounded.RotateRight, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("旋转 90°", style = MaterialTheme.typography.labelMedium)
             }
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = {
                     viewModel.updateParamsLive { it.copy(flipH = !it.flipH) }
                     viewModel.commitHistoryStep("水平翻转")
                 },
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = if (params.flipH) StudioColors.Accent else StudioColors.TextPrimary,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = if (params.flipH) colors.primaryContainer else colors.surfaceContainerHigh,
+                    contentColor = if (params.flipH) colors.onPrimaryContainer else colors.onSurface,
                 ),
             ) {
                 Icon(Icons.Rounded.Flip, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -256,7 +336,7 @@ private fun LightPanel(params: EditParams, viewModel: EditorViewModel) {
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 6.dp),
+            .padding(vertical = 8.dp),
     ) {
         PrecisionSlider(
             label = "曝光",
@@ -311,7 +391,7 @@ private fun ColorPanel(params: EditParams, viewModel: EditorViewModel) {
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = 6.dp),
+            .padding(vertical = 8.dp),
     ) {
         PrecisionSlider(
             label = "色温",
@@ -353,6 +433,7 @@ private fun HslPanel(
     onSelectBand: (Int) -> Unit,
     viewModel: EditorViewModel,
 ) {
+    val colors = MaterialTheme.colorScheme
     val cur = params.hsl.getOrElse(selectedBand) { HslAdjustment() }
     val bandName = HSL_BAND_COLORS.getOrNull(selectedBand)?.first ?: "红"
 
@@ -371,58 +452,67 @@ private fun HslPanel(
             .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp),
     ) {
-        Row(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            shape = RoundedCornerShape(16.dp),
+            color = colors.surfaceContainer,
         ) {
-            HSL_BAND_COLORS.forEachIndexed { idx, (name, color) ->
-                val active = idx == selectedBand
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onSelectBand(idx) }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                ) {
-                    Box(
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                HSL_BAND_COLORS.forEachIndexed { idx, (name, color) ->
+                    val active = idx == selectedBand
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .size(if (active) 24.dp else 20.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                            .border(
-                                if (active) 2.dp else 0.dp,
-                                if (active) Color.White else Color.Transparent,
-                                CircleShape,
-                            ),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = name,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (active) Color.White else StudioColors.TextSecondary,
-                    )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) colors.surfaceContainerHighest else Color.Transparent)
+                            .clickable { onSelectBand(idx) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (active) 24.dp else 20.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                                .border(
+                                    if (active) 2.dp else 0.dp,
+                                    if (active) Color.White else Color.Transparent,
+                                    CircleShape,
+                                ),
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) colors.onSurface else colors.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
 
         PrecisionSlider(
-            label = "${bandName} · 色相",
+            label = "$bandName · 色相",
             value = cur.hue,
             onValueChange = { v -> updateBand { it.copy(hue = v) } },
             onValueChangeFinished = { viewModel.commitHistoryStep("HSL ${bandName}色相") },
         )
         PrecisionSlider(
-            label = "${bandName} · 饱和度",
+            label = "$bandName · 饱和度",
             value = cur.saturation,
             onValueChange = { v -> updateBand { it.copy(saturation = v) } },
             onValueChangeFinished = { viewModel.commitHistoryStep("HSL ${bandName}饱和度") },
         )
         PrecisionSlider(
-            label = "${bandName} · 明度",
+            label = "$bandName · 明度",
             value = cur.luminance,
             onValueChange = { v -> updateBand { it.copy(luminance = v) } },
             onValueChangeFinished = { viewModel.commitHistoryStep("HSL ${bandName}明度") },
@@ -436,6 +526,7 @@ private fun RenderPanel(
     onPickCubeLut: () -> Unit,
     viewModel: EditorViewModel,
 ) {
+    val colors = MaterialTheme.colorScheme
     val params = state.params
     Column(
         modifier = Modifier
@@ -444,47 +535,60 @@ private fun RenderPanel(
             .padding(vertical = 8.dp),
     ) {
         val isHdrSource = state.metadata?.isHdr == true
-        Row(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            shape = RoundedCornerShape(16.dp),
+            color = colors.surfaceContainer,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("实时 HDR 预览", style = MaterialTheme.typography.titleMedium)
-                val capText = if (state.surfaceCapability.isHdrSurface()) {
-                    "表面: ${state.surfaceCapability.label} (峰值 ${String.format(Locale.US, "%.1fx", state.displayHdrRatio)})"
-                } else if (!isHdrSource) {
-                    "SDR 原图 · ${state.surfaceCapability.label}"
-                } else {
-                    "表面: ${state.surfaceCapability.label}（点击右上角或开关激活 HDR）"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("实时 HDR 预览", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                    val capText = if (state.surfaceCapability.isHdrSurface()) {
+                        "表面: ${state.surfaceCapability.label} (峰值 ${String.format(Locale.US, "%.1fx", state.displayHdrRatio)})"
+                    } else if (!isHdrSource) {
+                        "SDR 原图 · ${state.surfaceCapability.label}"
+                    } else {
+                        "表面: ${state.surfaceCapability.label}（点击右上角或开关激活 HDR）"
+                    }
+                    Text(
+                        text = capText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.surfaceCapability.isHdrSurface()) colors.secondary else colors.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = capText,
-                    style = MaterialTheme.typography.labelSmall,
+                Switch(
+                    checked = isHdrSource && state.isHdrPreviewEnabled,
+                    enabled = isHdrSource,
+                    onCheckedChange = { viewModel.toggleHdrPreview() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.onSecondary,
+                        checkedTrackColor = colors.secondary,
+                    ),
                 )
             }
-            Switch(
-                checked = isHdrSource && state.isHdrPreviewEnabled,
-                enabled = isHdrSource,
-                onCheckedChange = { viewModel.toggleHdrPreview() },
-                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = StudioColors.HdrCyan),
-            )
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
 
         Text(
             text = "色调映射曲线 (Tone Mapping)",
             style = MaterialTheme.typography.labelMedium,
+            color = colors.onSurface,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
         if (state.surfaceCapability.isHdrSurface()) {
             Text(
                 text = "控制 SDR 预览与导出底图 · 切回 SDR 可实时对比曲线效果",
                 style = MaterialTheme.typography.labelSmall,
-                color = StudioColors.HdrCyan,
+                color = colors.secondary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
             )
         }
@@ -498,31 +602,33 @@ private fun RenderPanel(
         ) {
             ToneMappingMode.entries.forEach { mode ->
                 val active = params.toneMappingMode == mode
-                Column(
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (active) colors.primaryContainer else colors.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (active) colors.primary else colors.outlineVariant,
+                    ),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (active) StudioColors.Accent.copy(alpha = 0.2f) else StudioColors.SurfaceElevated)
-                        .border(
-                            1.dp,
-                            if (active) StudioColors.Accent else StudioColors.CardBorder,
-                            RoundedCornerShape(10.dp),
-                        )
+                        .clip(RoundedCornerShape(14.dp))
                         .clickable {
                             viewModel.updateParamsLive { it.copy(toneMappingMode = mode) }
                             viewModel.commitHistoryStep("映射曲线: ${mode.label}")
-                        }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        },
                 ) {
-                    Text(
-                        text = mode.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (active) StudioColors.Accent else StudioColors.TextPrimary,
-                    )
-                    Text(
-                        text = mode.subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                    )
+                    Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)) {
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) colors.onPrimaryContainer else colors.onSurface,
+                        )
+                        Text(
+                            text = mode.subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) colors.onPrimaryContainer.copy(alpha = 0.85f) else colors.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -565,10 +671,14 @@ private fun RenderPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = onPickCubeLut,
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.TextPrimary),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                ),
             ) {
                 Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
@@ -579,8 +689,14 @@ private fun RenderPanel(
                 )
             }
             if (state.loadedLutTitle != null) {
-                IconButton(onClick = { viewModel.clearLut() }) {
-                    Icon(Icons.Rounded.Close, contentDescription = "清除 LUT", tint = StudioColors.TextSecondary)
+                FilledTonalIconButton(
+                    onClick = { viewModel.clearLut() },
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurfaceVariant,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "清除 LUT")
                 }
             }
         }

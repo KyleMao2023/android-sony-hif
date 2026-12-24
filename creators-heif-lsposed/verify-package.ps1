@@ -1,4 +1,4 @@
-param([string]$AndroidSdk='D:\Code\Android')
+param([string]$AndroidSdk='D:\Tools\Android\Sdk')
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $apk=Join-Path $root 'dist\creators-heif-wifi-0.2.0.apk'

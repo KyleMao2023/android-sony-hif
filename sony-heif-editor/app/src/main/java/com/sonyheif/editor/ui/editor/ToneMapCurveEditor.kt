@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -65,7 +66,8 @@ fun ToneMapCurveEditor(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("模板:", style = MaterialTheme.typography.labelSmall)
+            val colors = MaterialTheme.colorScheme
+            Text("模板:", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             listOf(
                 ToneMappingMode.BT2100_C1 to "载入 BT.2100",
                 ToneMappingMode.ACES_FILMIC to "载入 ACES",
@@ -74,16 +76,16 @@ fun ToneMapCurveEditor(
             ).forEach { (mode, label) ->
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(StudioColors.SurfaceElevated)
-                        .border(1.dp, StudioColors.CardBorder, RoundedCornerShape(6.dp))
+                        .clip(CircleShape)
+                        .background(colors.surfaceContainerHigh)
+                        .border(1.dp, colors.outlineVariant, CircleShape)
                         .clickable {
                             onPointsChange(ToneMappingPresets.samplePresetPoints(mode, shoulderKnee))
                             onPointsCommit()
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
-                    Text(label, style = MaterialTheme.typography.labelSmall, color = StudioColors.TextPrimary)
+                    Text(label, style = MaterialTheme.typography.labelSmall, color = colors.onSurface)
                 }
             }
         }
@@ -93,10 +95,10 @@ fun ToneMapCurveEditor(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(148.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(StudioColors.Bg)
-                .border(1.dp, StudioColors.CardBorder, RoundedCornerShape(12.dp)),
+                .height(176.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp)),
         ) {
             val lut = remember(points) { CurveSpline.evaluateLut(points, 128) }
             val sdrWhiteX = ToneMappingPresets.SDR_WHITE_X

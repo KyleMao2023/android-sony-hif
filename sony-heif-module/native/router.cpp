@@ -82,7 +82,7 @@ public:
             if(sony_hif_probe(encoded.data(),encoded.size(),&info_)!=0){HLOG("probe failed: %s",sony_hif_last_error());return false;}
             encoded_=std::make_shared<const std::vector<uint8_t>>(std::move(encoded));
             initialized_=true;
-            if(info_.hlg!=0){
+            if(sony_heif::shouldGenerateGainmap(info_)){
                 if(!alive_)alive_=std::make_shared<std::atomic<bool>>(true);
                 if(!gainmapConsumed_)gainmapConsumed_=std::make_shared<std::atomic<bool>>(false);
                 cacheKey_=sony_heif::computeGainmapCacheKey(encoded_);
@@ -119,7 +119,7 @@ public:
                     static_cast<unsigned long long>(result.elapsedMs));
             }catch(...){HLOG("decode queue allocation exception");return false;}
         }
-        if(info_.hlg!=0){
+        if(sony_heif::shouldGenerateGainmap(info_)){
             if(!gainmap_&&pixels_){
                 const uint8_t* gmData=nullptr;size_t gmLen=0;float gmMaxRatio=1.0f;
                 int gmStatus=sony_hif_gainmap(pixels_->get(),&gmData,&gmLen,&gmMaxRatio);

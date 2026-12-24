@@ -1,8 +1,8 @@
 package com.sonyheif.editor.ui.home
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -27,10 +28,10 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -46,7 +46,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sonyheif.editor.ui.editor.RecentEditItem
-import com.sonyheif.editor.ui.theme.StudioColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,13 +59,14 @@ fun HomeScreen(
     onOpenRecent: (RecentEditItem) -> Unit,
     onDeleteRecent: (String) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF10131B), StudioColors.Bg)
-                )
+                    listOf(colors.surfaceContainerLow, colors.background),
+                ),
             )
             .systemBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
@@ -75,18 +75,20 @@ fun HomeScreen(
         Text(
             text = "SONY HEIF STUDIO",
             style = MaterialTheme.typography.labelSmall,
-            color = StudioColors.Accent,
+            color = colors.primary,
             letterSpacing = 2.sp,
         )
         Spacer(Modifier.height(6.dp))
         Text(
             text = "10-bit 暗房编辑器",
             style = MaterialTheme.typography.titleLarge.copy(fontSize = 26.sp),
+            color = colors.onBackground,
         )
         Spacer(Modifier.height(6.dp))
         Text(
             text = "线性 FP16 GPU 管线 · 支持 60MP 10-bit .HIF / HLG / 8-bit JPG",
             style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant,
         )
 
         Spacer(Modifier.height(22.dp))
@@ -99,22 +101,28 @@ fun HomeScreen(
                 onClick = onPickDocument,
                 modifier = Modifier
                     .weight(1.25f)
-                    .height(54.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Accent),
+                    .height(56.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.primary,
+                    contentColor = colors.onPrimary,
+                ),
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("打开 .HIF / 原图", fontWeight = FontWeight.SemiBold)
             }
 
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = onPickGallery,
                 modifier = Modifier
                     .weight(1f)
-                    .height(54.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.TextPrimary),
+                    .height(56.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                ),
             ) {
                 Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(19.dp))
                 Spacer(Modifier.width(8.dp))
@@ -133,40 +141,51 @@ fun HomeScreen(
                 Icon(
                     Icons.Rounded.History,
                     contentDescription = null,
-                    tint = StudioColors.TextSecondary,
+                    tint = colors.onSurfaceVariant,
                     modifier = Modifier.size(17.dp),
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = "最近编辑记录",
                     style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface,
                 )
             }
             Text(
                 text = "仅存参数元数据 · ${formatBytes(totalMetadataBytes)}",
                 style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
             )
         }
 
         Spacer(Modifier.height(12.dp))
 
         if (recentEdits.isEmpty()) {
-            Box(
+            Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(StudioColors.Surface)
-                    .border(1.dp, StudioColors.CardBorder, RoundedCornerShape(16.dp)),
-                contentAlignment = Alignment.Center,
+                    .weight(1f),
+                shape = RoundedCornerShape(20.dp),
+                color = colors.surfaceContainer,
+                border = BorderStroke(1.dp, colors.outlineVariant),
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("暂无历史操作记录", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "编辑后的调色步骤会以轻量 JSON 保存，不复制原图",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                Box(contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(24.dp),
+                    ) {
+                        Text(
+                            text = "暂无历史操作记录",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "编辑后的调色步骤会以轻量 JSON 保存，不复制原图",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         } else {
@@ -193,24 +212,26 @@ private fun RecentEditRow(
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val rec = item.record
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .border(1.dp, StudioColors.CardBorder, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick),
-        color = StudioColors.Surface,
+        shape = RoundedCornerShape(18.dp),
+        color = colors.surfaceContainer,
+        border = BorderStroke(1.dp, colors.outlineVariant),
     ) {
         Row(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(StudioColors.SurfaceElevated),
+                    .size(58.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
                 val bmp = item.thumb
@@ -222,7 +243,11 @@ private fun RecentEditRow(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
-                    Text("HIF", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        text = "HIF",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                    )
                 }
             }
 
@@ -232,32 +257,30 @@ private fun RecentEditRow(
                 Text(
                     text = rec.displayName,
                     style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(5.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(
-                                if (rec.isHdr) StudioColors.HdrCyan.copy(alpha = 0.16f)
-                                else StudioColors.SurfaceElevated
-                            )
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    Surface(
+                        shape = CircleShape,
+                        color = if (rec.isHdr) colors.secondaryContainer else colors.surfaceContainerHigh,
                     ) {
                         Text(
                             text = rec.formatTag,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (rec.isHdr) StudioColors.HdrCyan else StudioColors.TextSecondary,
+                            color = if (rec.isHdr) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
                     Text(
                         text = "${rec.steps.size} 步 · ${formatDate(rec.updatedAtMs)}",
                         style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
                     )
                 }
             }
@@ -266,7 +289,7 @@ private fun RecentEditRow(
                 Icon(
                     Icons.Rounded.DeleteOutline,
                     contentDescription = "删除记录",
-                    tint = StudioColors.TextSecondary,
+                    tint = colors.onSurfaceVariant,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -276,7 +299,7 @@ private fun RecentEditRow(
 
 private fun formatBytes(bytes: Long): String {
     return when {
-        bytes < 1024 -> "${bytes} B"
+        bytes < 1024 -> "$bytes B"
         bytes < 1024 * 1024 -> "${bytes / 1024} KB"
         else -> String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
     }

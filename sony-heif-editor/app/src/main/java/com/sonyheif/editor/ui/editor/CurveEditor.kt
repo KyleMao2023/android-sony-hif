@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -86,24 +87,25 @@ fun CurveEditorPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val colors = MaterialTheme.colorScheme
                 CurveChannelTab.entries.forEach { tab ->
                     val isSel = tab == selectedTab
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSel) tab.color.copy(alpha = 0.2f) else StudioColors.SurfaceElevated)
+                            .clip(CircleShape)
+                            .background(if (isSel) tab.color.copy(alpha = 0.22f) else colors.surfaceContainerHigh)
                             .border(
                                 1.dp,
-                                if (isSel) tab.color else StudioColors.CardBorder,
-                                RoundedCornerShape(8.dp),
+                                if (isSel) tab.color else colors.outlineVariant,
+                                CircleShape,
                             )
                             .clickable { selectedTab = tab }
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                            .padding(horizontal = 13.dp, vertical = 5.dp),
                     ) {
                         Text(
                             text = tab.label,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isSel) tab.color else StudioColors.TextSecondary,
+                            color = if (isSel) tab.color else colors.onSurfaceVariant,
                         )
                     }
                 }
@@ -115,7 +117,7 @@ fun CurveEditorPanel(
                     onCurvesCommit()
                 },
             ) {
-                Text("重置通道", style = MaterialTheme.typography.labelMedium, color = StudioColors.Accent)
+                Text("重置通道", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             }
         }
 
@@ -124,10 +126,10 @@ fun CurveEditorPanel(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(148.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(StudioColors.Bg)
-                .border(1.dp, StudioColors.CardBorder, RoundedCornerShape(12.dp)),
+                .height(176.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp)),
         ) {
             val lut = remember(activePoints) { CurveSpline.evaluateLut(activePoints, 128) }
 

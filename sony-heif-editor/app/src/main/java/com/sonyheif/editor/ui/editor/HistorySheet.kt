@@ -1,7 +1,7 @@
 package com.sonyheif.editor.ui.editor
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,9 +19,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,7 +32,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.sonyheif.editor.model.HistoryStep
-import com.sonyheif.editor.ui.theme.StudioColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,10 +48,11 @@ fun HistorySheet(
     onResetAll: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = StudioColors.Surface,
-        contentColor = StudioColors.TextPrimary,
+        containerColor = colors.surfaceContainerLow,
+        contentColor = colors.onSurface,
     ) {
         Column(
             modifier = Modifier
@@ -65,32 +66,44 @@ fun HistorySheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column {
-                    Text("操作历史记录", style = MaterialTheme.typography.titleLarge)
-                    Text("仅存储轻量参数快照 · 可回溯至任意步骤", style = MaterialTheme.typography.labelSmall)
+                    Text("操作历史记录", style = MaterialTheme.typography.titleLarge, color = colors.onSurface)
+                    Text(
+                        text = "仅存储轻量参数快照 · 可回溯至任意步骤",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                    )
                 }
                 TextButton(onClick = onResetAll) {
-                    Text("恢复原图", color = StudioColors.DangerRed)
+                    Text("恢复原图", color = colors.error)
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onCopyRecipe,
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.TextPrimary),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurface,
+                    ),
                 ) {
                     Text("复制调色配方", style = MaterialTheme.typography.labelMedium)
                 }
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onPasteRecipe,
                     enabled = hasCopiedRecipe,
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.Accent),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.primaryContainer,
+                        contentColor = colors.onPrimaryContainer,
+                    ),
                 ) {
                     Text("粘贴配方", style = MaterialTheme.typography.labelMedium)
                 }
@@ -107,44 +120,52 @@ fun HistorySheet(
                 itemsIndexed(steps, key = { _, s -> s.id }) { index, step ->
                     val isActive = index == activeStepIndex
                     val isFuture = index > activeStepIndex
-                    Row(
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isActive) StudioColors.Accent.copy(alpha = 0.16f) else StudioColors.SurfaceElevated)
-                            .border(
-                                1.dp,
-                                if (isActive) StudioColors.Accent else Color.Transparent,
-                                RoundedCornerShape(10.dp),
-                            )
-                            .clickable { onJumpToStep(index) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onJumpToStep(index) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isActive) colors.primaryContainer else colors.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isActive) colors.primary else Color.Transparent,
+                        ),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(8.dp)
-                                .height(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isActive -> StudioColors.Accent
-                                        isFuture -> StudioColors.TextSecondary.copy(alpha = 0.35f)
-                                        else -> StudioColors.SuccessGreen
-                                    }
-                                ),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = "${index + 1}. ${step.label}",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (isFuture) StudioColors.TextSecondary else StudioColors.TextPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(step.timestampMs)),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(8.dp)
+                                    .height(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isActive -> colors.primary
+                                            isFuture -> colors.onSurfaceVariant.copy(alpha = 0.35f)
+                                            else -> colors.tertiary
+                                        },
+                                    ),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "${index + 1}. ${step.label}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = when {
+                                    isActive -> colors.onPrimaryContainer
+                                    isFuture -> colors.onSurfaceVariant
+                                    else -> colors.onSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(step.timestampMs)),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isActive) colors.onPrimaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

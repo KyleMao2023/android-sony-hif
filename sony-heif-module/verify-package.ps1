@@ -1,4 +1,4 @@
-param([string]$AndroidSdk='D:\Code\Android')
+param([string]$AndroidSdk='D:\Tools\Android\Sdk')
 $ErrorActionPreference='Stop'
 $projectRoot=$PSScriptRoot
 $versionLine=Get-Content -LiteralPath (Join-Path $projectRoot 'module\module.prop') | Where-Object {$_ -match '^version='}

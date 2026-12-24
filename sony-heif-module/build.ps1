@@ -1,6 +1,6 @@
 param(
-    [string]$AndroidSdk='D:\Code\Android',
-    [string]$RustToolchain='C:\Users\Lenovo\.rustup\toolchains\stable-x86_64-pc-windows-gnu',
+    [string]$AndroidSdk='D:\Tools\Android\Sdk',
+    [string]$RustToolchain='D:\Tools\Rust\rustup\toolchains\stable-x86_64-pc-windows-gnu',
     [switch]$SkipRust
 )
 $ErrorActionPreference='Stop'

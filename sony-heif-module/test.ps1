@@ -1,4 +1,4 @@
-param([switch]$FullSamples,[string]$RustToolchain='C:\Users\Lenovo\.rustup\toolchains\stable-x86_64-pc-windows-gnu')
+param([switch]$FullSamples,[string]$RustToolchain='D:\Tools\Rust\rustup\toolchains\stable-x86_64-pc-windows-gnu')
 $ErrorActionPreference='Stop'
 $projectRoot=$PSScriptRoot
 $priorRustc=$env:RUSTC
@@ -14,7 +14,7 @@ try{
         if($LASTEXITCODE -ne 0){throw 'Full-resolution sample test failed'}
     }
 }finally{$env:RUSTC=$priorRustc;$env:SONY_HIF_SAMPLES=$priorSamples}
-$gpp='D:\Program Files\Mingw64\bin\g++.exe'
+$gpp='D:\Tools\Mingw64\bin\g++.exe'
 if(-not(Test-Path -LiteralPath $gpp)){throw 'Set the host g++ path in test.ps1'}
 & $gpp -std=c++17 -Wall -Wextra -Werror -I (Join-Path $projectRoot 'native') (Join-Path $projectRoot 'native\stream.cpp') (Join-Path $projectRoot 'tests\stream_test.cpp') -o (Join-Path $projectRoot 'tests\stream_test.exe')
 if($LASTEXITCODE -ne 0){throw 'Stream test compile failed'}

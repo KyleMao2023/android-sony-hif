@@ -60,14 +60,24 @@ fn run(bytes: &[u8], options: &DecodeOptions, threads: Option<usize>) -> Result<
     let decoded = decode_item(&ctx, id, &p, threads)?;
     let alpha = alpha_frame(&ctx, id, options, limit, threads)?;
     let (layout, alpha) = (options.layout, alpha.as_ref());
-    let image = match &decoded {
-        Decoded::Picture(frame) => {
-            color::convert_source(&Source::Frame(frame), alpha, nclx, layout, limit, threads)?
+    let image = match decoded {
+        Decoded::Picture(mut frame) => {
+            if cw == 0 || ch == 0 || cw > frame.width || ch > frame.height {
+                return Err(Error::Malformed(
+                    "ispe dimensions exceed decoded picture",
+                ));
+            }
+            if (frame.width, frame.height) != (cw, ch) {
+                frame.width = cw;
+                frame.height = ch;
+                frame.validate()?;
+            }
+            color::convert_source(&Source::Frame(&frame), alpha, nclx, layout, limit, threads)?
         }
         // The tiles are read in place: a canvas would be allocated, zeroed
         // and filled only for the colour pass to read it straight back.
         Decoded::Tiles(g, tiles) => {
-            let mosaic = Mosaic::new(g, tiles)?;
+            let mosaic = Mosaic::new(&g, &tiles)?;
             color::convert_source(
                 &Source::Mosaic(&mosaic),
                 alpha,

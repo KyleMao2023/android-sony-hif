@@ -1,31 +1,37 @@
 package com.sonyheif.editor.ui.editor
 
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
-import com.sonyheif.editor.ui.theme.StudioColors
 import java.util.Locale
 import kotlin.math.abs
 
@@ -45,7 +51,24 @@ fun PrecisionSlider(
 ) {
     val haptic = LocalHapticFeedback.current
     val latestVal by rememberUpdatedState(value)
-    var lastHapticSide by remember { mutableFloatStateOf(value - defaultValue) }
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
+    var isDragging by remember { mutableStateOf(false) }
+
+    val minV = valueRange.start
+    val maxV = valueRange.endInclusive
+    val span = (maxV - minV).coerceAtLeast(1e-4f)
+    val isModified = abs(value - defaultValue) > span * 0.002f
+
+    val colors = MaterialTheme.colorScheme
+    val handleWidth by animateDpAsState(
+        targetValue = if (isDragging) 6.dp else 4.dp,
+        label = "sliderHandleWidth",
+    )
+    val handleHeight by animateDpAsState(
+        targetValue = if (isDragging) 28.dp else 24.dp,
+        label = "sliderHandleHeight",
+    )
 
     Column(
         modifier = modifier
@@ -60,111 +83,176 @@ fun PrecisionSlider(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (abs(value - defaultValue) > 1e-3f) StudioColors.TextPrimary else StudioColors.TextSecondary,
+                color = if (isModified) colors.onSurface else colors.onSurfaceVariant,
             )
-            Text(
-                text = formatValue(value),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (abs(value - defaultValue) > 1e-3f) StudioColors.Accent else StudioColors.TextSecondary,
-            )
+            Surface(
+                shape = CircleShape,
+                color = if (isModified) colors.primaryContainer else colors.surfaceContainerHigh,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = isModified) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnValueChange(defaultValue)
+                        latestOnValueChangeFinished()
+                    },
+            ) {
+                Text(
+                    text = formatValue(value),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isModified) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                )
+            }
         }
-
-        val minV = valueRange.start
-        val maxV = valueRange.endInclusive
-        val span = (maxV - minV).coerceAtLeast(1e-4f)
 
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(48.dp)
                 .pointerInput(minV, maxV, defaultValue) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onValueChange(defaultValue)
-                            onValueChangeFinished()
-                        },
-                        onTap = { pos ->
-                            val frac = (pos.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            var target = minV + frac * span
-                            if (abs(target - defaultValue) < span * 0.025f) {
+                    val pad = 12.dp.toPx()
+                    val thumbGrabRadius = 32.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val trackW = (size.width - pad * 2f).coerceAtLeast(1f)
+                        val currentFrac = ((latestVal - minV) / span).coerceIn(0f, 1f)
+                        val thumbX = pad + currentFrac * trackW
+
+                        var dragging = abs(down.position.x - thumbX) <= thumbGrabRadius
+                        if (dragging) {
+                            isDragging = true
+                            down.consume()
+                        }
+
+                        var rawVal = latestVal
+                        var lastHapticSide = latestVal - defaultValue
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var moved = false
+                        var yieldedToScroll = false
+                        val slop = viewConfiguration.touchSlop * 0.55f
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+
+                                val dx = change.position.x - change.previousPosition.x
+                                val dy = change.position.y - change.previousPosition.y
+                                totalDx += dx
+                                totalDy += dy
+
+                                if (!dragging) {
+                                    if (abs(totalDy) > slop && abs(totalDy) > abs(totalDx) * 1.4f) {
+                                        yieldedToScroll = true
+                                        break
+                                    }
+                                    if (abs(totalDx) > slop || (abs(totalDx) > 4f && abs(totalDx) >= abs(totalDy) * 0.55f)) {
+                                        dragging = true
+                                        isDragging = true
+                                    }
+                                }
+
+                                if (dragging && abs(dx) > 0f) {
+                                    change.consume()
+                                    moved = true
+                                    rawVal = (rawVal + (dx / trackW) * span).coerceIn(minV, maxV)
+                                    val diff = rawVal - defaultValue
+                                    if ((lastHapticSide < 0f && diff >= 0f) || (lastHapticSide > 0f && diff <= 0f)) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    val snapped = if (abs(diff) < span * 0.012f) defaultValue else rawVal
+                                    lastHapticSide = snapped - defaultValue
+                                    latestOnValueChange(snapped)
+                                }
+                            }
+                        } finally {
+                            isDragging = false
+                        }
+
+                        if (dragging && moved) {
+                            latestOnValueChangeFinished()
+                        } else if (!yieldedToScroll && !moved) {
+                            val frac = ((down.position.x - pad) / trackW).coerceIn(0f, 1f)
+                            var target = (minV + frac * span).coerceIn(minV, maxV)
+                            if (abs(target - defaultValue) < span * 0.02f) {
                                 target = defaultValue
                             }
-                            onValueChange(target)
-                            onValueChangeFinished()
-                        },
-                    )
-                }
-                .pointerInput(minV, maxV, defaultValue) {
-                    detectHorizontalDragGestures(
-                        onDragEnd = { onValueChangeFinished() },
-                        onDragCancel = { onValueChangeFinished() },
-                        onHorizontalDrag = { change, dragAmount ->
-                            change.consume()
-                            val delta = (dragAmount / size.width.coerceAtLeast(1)) * span
-                            var next = (latestVal + delta).coerceIn(minV, maxV)
-                            val diff = next - defaultValue
-                            if ((lastHapticSide < 0f && diff >= 0f) || (lastHapticSide > 0f && diff <= 0f)) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            if (abs(diff) < span * 0.015f) {
-                                next = defaultValue
-                            }
-                            lastHapticSide = next - defaultValue
-                            onValueChange(next)
-                        },
-                    )
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnValueChange(target)
+                            latestOnValueChangeFinished()
+                        }
+                    }
                 },
         ) {
             val cy = size.height * 0.5f
-            val w = size.width
-            val pad = 8.dp.toPx()
-            val trackW = (w - pad * 2f).coerceAtLeast(1f)
+            val pad = 12.dp.toPx()
+            val trackW = (size.width - pad * 2f).coerceAtLeast(1f)
             val frac = ((value - minV) / span).coerceIn(0f, 1f)
             val defFrac = ((defaultValue - minV) / span).coerceIn(0f, 1f)
 
             val defX = pad + defFrac * trackW
             val curX = pad + frac * trackW
+            val trackStroke = 6.dp.toPx()
 
-            // Subtle ruler ticks
-            val tickCount = 24
-            for (i in 0..tickCount) {
-                val tx = pad + (i / tickCount.toFloat()) * trackW
-                val isCenter = i == tickCount / 2
+            // Inactive track base
+            drawLine(
+                color = colors.surfaceContainerHighest,
+                start = Offset(pad, cy),
+                end = Offset(pad + trackW, cy),
+                strokeWidth = trackStroke,
+                cap = StrokeCap.Round,
+            )
+
+            // Active segment from defaultValue to current
+            if (abs(curX - defX) > 1f) {
                 drawLine(
-                    color = if (isCenter) Color(0x66FFFFFF) else Color(0x28FFFFFF),
-                    start = Offset(tx, cy - if (isCenter) 6.dp.toPx() else 3.dp.toPx()),
-                    end = Offset(tx, cy + if (isCenter) 6.dp.toPx() else 3.dp.toPx()),
-                    strokeWidth = 1.dp.toPx(),
+                    color = colors.primary,
+                    start = Offset(defX, cy),
+                    end = Offset(curX, cy),
+                    strokeWidth = trackStroke,
+                    cap = StrokeCap.Round,
                 )
             }
 
-            // Track base
-            drawLine(
-                color = StudioColors.CardBorder,
-                start = Offset(pad, cy),
-                end = Offset(pad + trackW, cy),
-                strokeWidth = 3.dp.toPx(),
-            )
-
-            // Active fill from defaultValue to current
-            drawLine(
-                color = StudioColors.Accent,
-                start = Offset(defX, cy),
-                end = Offset(curX, cy),
-                strokeWidth = 3.dp.toPx(),
-            )
-
-            // Thumb
+            // End stop dots
+            val stopRadius = 2.dp.toPx()
             drawCircle(
-                color = Color.White,
-                radius = 7.dp.toPx(),
-                center = Offset(curX, cy),
+                color = colors.onSurfaceVariant.copy(alpha = 0.45f),
+                radius = stopRadius,
+                center = Offset(pad + 3.dp.toPx(), cy),
             )
             drawCircle(
-                color = StudioColors.Accent,
-                radius = 3.5.dp.toPx(),
-                center = Offset(curX, cy),
+                color = colors.onSurfaceVariant.copy(alpha = 0.45f),
+                radius = stopRadius,
+                center = Offset(pad + trackW - 3.dp.toPx(), cy),
+            )
+
+            // Subtle default-value dot
+            if (abs(curX - defX) > 10.dp.toPx()) {
+                drawCircle(
+                    color = colors.onSurfaceVariant.copy(alpha = 0.7f),
+                    radius = 2.5.dp.toPx(),
+                    center = Offset(defX, cy),
+                )
+            }
+
+            // M3 expressive vertical pill handle with surfaceContainerLow halo
+            val hw = handleWidth.toPx()
+            val hh = handleHeight.toPx()
+            val gap = 4.dp.toPx()
+            drawRoundRect(
+                color = colors.surfaceContainerLow,
+                topLeft = Offset(curX - hw * 0.5f - gap, cy - hh * 0.5f - gap * 0.5f),
+                size = Size(hw + gap * 2f, hh + gap),
+                cornerRadius = CornerRadius((hw + gap * 2f) * 0.5f),
+            )
+            drawRoundRect(
+                color = colors.primary,
+                topLeft = Offset(curX - hw * 0.5f, cy - hh * 0.5f),
+                size = Size(hw, hh),
+                cornerRadius = CornerRadius(hw * 0.5f),
             )
         }
     }

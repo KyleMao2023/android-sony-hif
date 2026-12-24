@@ -199,12 +199,12 @@ int main() {
         CHECK(!sony_heif::canInstallGainmapHook(36, miss3));
     }
 
-    // 4. Router: HLG BT.2020 injects Display P3 ICC, does not decode on init() alone,
+    // 4. Router: HLG BT.2020 (>512px long edge) injects Display P3 ICC, does not decode on init() alone,
     //    and retains Gainmap even after final scanline releases pixels.
     {
         sony_heif::clearGainmapCache();
         gDecodeCalls = 0;
-        gNextProbe = HifInfo{4, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 4, 2};
+        gNextProbe = HifInfo{640, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 640, 2};
         gNextGainmap = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
         gNextMaxRatio = 3.5f;
         // 4a. inJustDecodeBounds=true pattern: init() followed by destroy must NEVER trigger decode()
@@ -226,7 +226,7 @@ int main() {
         CHECK(decoder->setOutputColor(kHeifColorFormat_RGBA_8888));
         CHECK(decoder->decode(&frame));
         CHECK(gLiveDecoded == 1 && gDecodeCalls == 1);
-        std::vector<uint8_t> row(16);
+        std::vector<uint8_t> row(640 * 4);
         CHECK(decoder->getScanline(row.data()));
         CHECK(decoder->getScanline(row.data()));
         // Final scanline must have released the large pixel buffer, while Gainmap stays ready for Skia!
@@ -272,7 +272,7 @@ int main() {
     {
         sony_heif::clearGainmapCache();
         gDecodeCalls = 0;
-        gNextProbe = HifInfo{4, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 4, 2};
+        gNextProbe = HifInfo{640, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 640, 2};
         gNextGainmap = {0x89, 'P', 'N', 'G', 1, 2, 3, 4};
         gNextMaxRatio = 2.8f;
         {
@@ -306,7 +306,7 @@ int main() {
     {
         sony_heif::clearGainmapCache();
         gDecodeCalls = 0;
-        gNextProbe = HifInfo{4, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 4, 2};
+        gNextProbe = HifInfo{640, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 640, 2};
         gNextGainmap.clear();
         gNextMaxRatio = 1.0f;
         {
@@ -350,6 +350,39 @@ int main() {
         sony_heif::clearGainmapCache();
     }
 
+    // 4g. Small HLG thumbnails (<=512px long edge, e.g. 320x212) still emit Display P3 ICC,
+    //     but must skip pending Gainmap registration and must not evict full-photo LRU cache entries.
+    {
+        CHECK(!sony_heif::shouldGenerateGainmap(HifInfo{320, 212, 10, 1, 1, sony_heif::kPrimariesBt2020, 1, 1, 320, 212}));
+        CHECK(!sony_heif::shouldGenerateGainmap(HifInfo{212, 320, 10, 1, 1, sony_heif::kPrimariesBt2020, 1, 1, 212, 320}));
+        CHECK(!sony_heif::shouldGenerateGainmap(HifInfo{512, 340, 10, 1, 1, sony_heif::kPrimariesBt2020, 1, 1, 512, 340}));
+        CHECK(sony_heif::shouldGenerateGainmap(HifInfo{513, 340, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 513, 340}));
+        CHECK(sony_heif::shouldGenerateGainmap(HifInfo{1080, 1616, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 1080, 1616}));
+        CHECK(!sony_heif::shouldGenerateGainmap(HifInfo{1616, 1080, 10, 2, 0, sony_heif::kPrimariesBt709, 1, 1, 1616, 1080}));
+
+        sony_heif::clearGainmapCache();
+        auto hotFullPhoto = std::make_shared<sony_heif::GainmapPayload>(sony_heif::GainmapPayload{{0xAA, 0xBB}, 3.2f});
+        sony_heif::storeGainmapCache({777, 40}, hotFullPhoto);
+
+        gNextProbe = HifInfo{320, 212, 10, 1, 1, sony_heif::kPrimariesBt2020, 1, 1, 320, 212};
+        gNextGainmap.clear();
+        gNextMaxRatio = 1.0f;
+        for (uint8_t tag = 20; tag < 30; ++tag) {
+            std::unique_ptr<HeifDecoder> thumbDecoder(sony_heif_create_decoder(dummyFactory));
+            HeifFrameInfo frame{};
+            CHECK(thumbDecoder->init(new MemStream(makeSonyHeader(tag)), &frame));
+            CHECK(frame.mIccData.size() == sony_heif::displayP3IccProfile().size());
+            CHECK(!sony_heif::takePendingGainmapRequestForCurrentThread().valid());
+            CHECK(thumbDecoder->setOutputColor(kHeifColorFormat_RGBA_8888));
+            CHECK(thumbDecoder->decode(&frame));
+            CHECK(!sony_heif::takePendingGainmapRequestForCurrentThread().valid());
+        }
+        std::shared_ptr<const sony_heif::GainmapPayload> stillCached;
+        CHECK(sony_heif::lookupGainmapCache({777, 40}, &stillCached));
+        CHECK(stillCached && stillCached->imageBytes == hotFullPhoto->imageBytes);
+        sony_heif::clearGainmapCache();
+    }
+
     // 5. Router: sRGB non-HLG Sony HIF must NOT emit Display P3 ICC and must NOT arm Gainmap.
     {
         gNextProbe = HifInfo{4, 2, 10, 1, 0, sony_heif::kPrimariesBt709, 1, 1, 4, 2};
@@ -381,7 +414,7 @@ int main() {
 
     // 7. Cross-thread Router destruction invalidates pending Gainmap on the decoding thread.
     {
-        gNextProbe = HifInfo{4, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 4, 2};
+        gNextProbe = HifInfo{640, 2, 10, 2, 1, sony_heif::kPrimariesBt2020, 1, 1, 640, 2};
         gNextGainmap = {1, 2, 3, 4};
         gNextMaxRatio = 5.0f;
         HeifDecoder* rawDecoder = sony_heif_create_decoder(dummyFactory);

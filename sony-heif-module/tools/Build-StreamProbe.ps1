@@ -1,4 +1,4 @@
-param([string]$AndroidSdk='D:\Code\Android')
+param([string]$AndroidSdk='D:\Tools\Android\Sdk')
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $out=Join-Path $root 'build\android-stream-probe'

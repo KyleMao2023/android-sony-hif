@@ -1,4 +1,4 @@
-param([string]$AndroidSdk='D:\Code\Android')
+param([string]$AndroidSdk='D:\Tools\Android\Sdk')
 $ErrorActionPreference='Stop'
 $java=Join-Path $AndroidSdk 'jdk-17.0.20.1+1\bin\java.exe'
 $javac=Join-Path $AndroidSdk 'jdk-17.0.20.1+1\bin\javac.exe'

@@ -1,6 +1,7 @@
 #pragma once
 #include "codec_ffi.h"
 #include "decode_queue.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,9 +15,14 @@ namespace sony_heif {
 constexpr uint32_t kPrimariesBt709 = 1;
 constexpr uint32_t kPrimariesBt2020 = 9;
 constexpr uint32_t kPrimariesDisplayP3 = 12;
+constexpr uint32_t kGainmapMinLongEdge = 512;
 
 inline bool usesDisplayP3(const HifInfo& info) {
     return info.hlg != 0 || info.primaries == kPrimariesBt2020 || info.primaries == kPrimariesDisplayP3;
+}
+
+inline bool shouldGenerateGainmap(const HifInfo& info) {
+    return info.hlg != 0 && std::max(info.width, info.height) > kGainmapMinLongEdge;
 }
 
 const std::array<uint8_t, 492>& displayP3IccProfile();
