@@ -34,6 +34,8 @@
 *.log
 *.jks
 *.keystore
+*.p12
+signing.properties
 local.properties
 .DS_Store
 Thumbs.db

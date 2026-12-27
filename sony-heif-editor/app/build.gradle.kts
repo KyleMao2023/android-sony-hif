@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -28,12 +30,46 @@ android {
         }
     }
 
+    val signingPropsFile = rootProject.file("signing.properties")
+    val signingProps = Properties()
+    if (signingPropsFile.isFile) {
+        signingPropsFile.inputStream().use { signingProps.load(it) }
+    }
+    val releaseStoreFilePath = System.getenv("SONY_EDITOR_KEYSTORE_FILE")
+        ?: signingProps.getProperty("storeFile")
+    val releaseStorePassword = System.getenv("SONY_EDITOR_KEYSTORE_PASSWORD")
+        ?: signingProps.getProperty("storePassword")
+    val releaseKeyAlias = System.getenv("SONY_EDITOR_KEY_ALIAS")
+        ?: signingProps.getProperty("keyAlias")
+    val releaseKeyPassword = System.getenv("SONY_EDITOR_KEY_PASSWORD")
+        ?: signingProps.getProperty("keyPassword")
+    val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

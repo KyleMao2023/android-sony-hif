@@ -1,59 +1,77 @@
-# Android Sony HEIF Suite
+# Edit Sony HIF and HLG photos on Android without root
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Android releases](https://github.com/KyleMao2023/android-sony-hif/releases) · [Windows viewer and Photoshop plug-in](https://github.com/KyleMao2023/windows-sony-hif)
 
-Enable **Sony Creators' App Wi-Fi HEIF transfer**, **system-level Sony `.HIF` viewing & sharing** (Gallery, WeChat, Creators' App), and **standalone 10-bit HIF / HLG mobile photo editing** on Android devices, without replacing stock apps or altering original camera files.
+**Already have a Sony `.HIF` file on your phone? All you need is Sony HEIF Editor.** Open the 10-bit original on an ARM64 phone running Android 14 or later. Adjust exposure and color, compare SDR and HDR previews, then export an HLG shot as an Ultra HDR JPEG or save an sRGB copy to share.
 
-## Tested Environment
+The editor works on its own. Two optional modules for rooted phones add viewing in selected apps and manual Wi-Fi imports through Sony Creators' App.
 
-- **Device**: Xiaomi 14 Pro (`ARM64`)
-- **OS**: Android 16 / HyperOS 3.0.308
-- **Root / Hook** (for Zygisk & LSPosed modules): KernelSU + Zygisk Next + LSPosed
-- **Target Apps**: Xiaomi Gallery, WeChat, Sony Creators' App `3.5.0` / `3.6.0` / `3.6.2`
+## Try your first HLG edit
 
-## Components
+1. Look for **Sony HEIF Editor** in [Releases](https://github.com/KyleMao2023/android-sony-hif/releases) and choose `sony-heif-editor-…-arm64-release.apk`. If the file is still on your camera, you can copy it to your phone with a card reader or computer.
+2. Tap **打开 .HIF / 原图** (Open HIF / original) to choose a file. Try this route if your gallery doesn't list the photo. The editor UI is currently in Chinese.
+3. Pick an HLG shot with bright clouds, a sunset or city lights. Lower the highlights and press and hold the image to compare it with the original. Tap **SDR / HDR** at the top right to compare previews. HDR display depends on your device and OS.
+4. Tap **导出** (Export). The app saves a new copy in `Pictures/SonyHeifEditor` and leaves the original untouched. Keep full resolution or cap the long edge at 4096 or 2048 pixels.
 
-| Component | Type | What It Does | Docs |
-| --- | --- | --- | --- |
-| **Sony HEIF Entry** (`0.3.2`) | Zygisk Module | Hooks `libhwui.so` `createHeifDecoder()` (plus optional Android 14+ `SkAndroidCodec::getGainmapAndroidCodec`) in Gallery, WeChat, and Creators' App; software-decodes Sony `heix + SHIF` `.HIF` (10-bit 4:2:0 / 4:2:2 / 4:2:2 HLG, both full `grid` primaries and CTB-padded single-item camera previews) with multi-core parallel decoding & AArch64 NEON packing, Display P3 ICC, luminance-driven halo-free BT.2100 tone mapping, and Ultra HDR Gainmap (including `BitmapRegionDecoder` zoom tiles), delegating standard phone HEIC back to the system decoder. | [English](sony-heif-module/README.md) · [中文](sony-heif-module/README.zh-CN.md) |
-| **Creators HEIF Wi-Fi** (`0.2.0`) | LSPosed Module | Unlocks manual Wi-Fi HEIF selection and original-file transfer in Sony Creators' App `3.5.0` / `3.6.0+` (contract-validated) without altering global settings. | [English](creators-heif-lsposed/README.md) · [中文](creators-heif-lsposed/README.zh-CN.md) |
-| **Sony HEIF Editor** (`0.1.0`) | Standalone Android App (API 34+, no root) | Pure-Rust 10-bit HEVC decoder + OpenGL ES 3.2 linear FP16 (`RGBA16F`) GPU darkroom for Sony `.HIF` (including 60MP grids & HLG) and JPEG, featuring two-tier proxy / 1:1 ROI zoom, live Android 14+ HDR preview, `BT.2100 C1`/`AgX`/`Filmic` tone curves, `.cube` 3D LUTs, non-destructive history, and tiled Ultra HDR JPEG export with preserved Sony EXIF. | [English](sony-heif-editor/README.md) · [中文](sony-heif-editor/README.zh-CN.md) |
+| Where will you view it? | Export format |
+| --- | --- |
+| HDR-capable display and viewer | **Ultra HDR JPEG** for HDR sources. The editor uses a Display P3 base and generates a gain map when the image benefits from it. |
+| Color-managed, wide-gamut SDR display | **Display P3 JPEG** |
+| Messaging app, forum or website | **sRGB JPEG**. Choose 2048 pixels for a smaller file. |
 
-## Quick Start (Prebuilt Releases)
+> When the highlights need little extra brightness, the editor skips the gain map. Look for **含 Ultra HDR Gainmap** in the save confirmation to verify that one was written. Exports can retain shooting metadata, including GPS coordinates. Check the EXIF data before sharing publicly.
 
-1. *(Rooted viewing & transfer)* Flash `sony-heif-entry-0.3.2-arm64.zip` in Magisk or KernelSU (Zygisk enabled).
-2. *(Rooted transfer)* Install `creators-heif-wifi-0.2.0.apk`, enable **Creators HEIF Wi-Fi** in LSPosed, and set its scope exclusively to **Creators' App (`jp.co.sony.ips.portalapp`)**.
-3. Reboot or force-stop and relaunch Gallery, WeChat, and Creators' App so the new processes load the modules.
-4. Connect your Sony camera via Creators' App Wi-Fi to preview thumbnails/screennails in full color & resolution and download original `.HIF` files. You can view and share them directly in Gallery and WeChat.
-5. *(Optional, no root required)* Install `sony-heif-editor-0.1.0-arm64-*.apk` (Android 14+ / ARM64) to edit `.HIF` / HLG photos in 10-bit linear FP16 and export Ultra HDR / Display P3 / sRGB JPEGs.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/images/editor-hlg-before.jpg" alt="Sony HEIF Editor opening a 60 MP HLG original at +0.00 EV with 17.9% HDR highlights" width="300" />
+      <br /><sub><b>Initial view (+0.00 EV)</b>: 9504 × 6336 Sony HLG original with <code>17.9%</code> HDR highlight headroom above SDR white</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/images/editor-hlg-after.jpg" alt="Sony HEIF Editor pulling exposure to -2.38 EV in linear FP16 to recover blue sky and sunlit foliage" width="300" />
+      <br /><sub><b>Exposure pulled (-2.38 EV)</b>: HDR highlight indicator drops to <code>0.0%</code>, recovering blue sky and sunlit foliage cleanly in linear FP16</sub>
+    </td>
+  </tr>
+</table>
 
-## Building from Source
+<p align="center">
+  <img src="assets/images/editor-export-preview.jpg" alt="Final JPEG exported from Sony HEIF Editor" width="760" />
+  <br /><sub>Exported result from the same 60 MP HLG original (compressed SDR preview for web; Ultra HDR export writes an accompanying gain map for HDR displays)</sub>
+</p>
 
-All three components include PowerShell build and verification scripts:
+## Editing a set of photos
 
-```powershell
-# 1. Native Zygisk decoder module
-cd sony-heif-module
-.\build.ps1 -AndroidSdk "<path-to-android-sdk>" -RustToolchain "<path-to-rust-toolchain>"
-.\test.ps1
-.\verify-package.ps1 -AndroidSdk "<path-to-android-sdk>"
+- **Check fine detail.** The editor decodes 10-bit Sony 4:2:0, 4:2:2 and 4:2:2 HLG files directly, including tested 9504 × 6336 photos. It processes color in linear FP16, uses a smaller preview for adjustments, loads source pixels as you zoom and renders exports in tiles.
+- **Control the SDR version of an HDR photo.** In SDR preview, choose BT.2100, ACES Filmic, AgX, Filmic or a custom tone curve to shape the base image. Switch back to HDR to check bright areas.
+- **Reuse a look across photos.** Adjust HSL or curves, or import a `.cube` 3D LUT. In History, tap **复制调色配方** (Copy adjustments), open the next photo and choose **粘贴配方** (Paste). Each shot keeps its own crop and rotation. Reopen the same original to resume its edit history.
 
-# 2. Creators' App LSPosed module
-cd ..\creators-heif-lsposed
-.\test.ps1 -AndroidSdk "<path-to-android-sdk>"
-.\build.ps1 -AndroidSdk "<path-to-android-sdk>"
-.\verify-package.ps1 -AndroidSdk "<path-to-android-sdk>"
+[Editor guide and build instructions](sony-heif-editor/README.md)
 
-# 3. Standalone 10-bit HIF/HLG Android editor
-cd ..\sony-heif-editor
-cargo test --offline --release --lib --manifest-path .\rust\Cargo.toml
-.\build.ps1 -AndroidSdk "<path-to-android-sdk>" -RustToolchain "<path-to-rust-toolchain>"
-```
+## Optional modules for rooted phones
 
-See each component's README for toolchain details, architecture notes, and customization instructions.
+| Goal | Component | Scope |
+| --- | --- | --- |
+| View Sony HIF inside selected Android apps | [Sony HEIF Entry](sony-heif-module/README.md) (`0.3.3`) · ARM64 + Zygisk | Hooks `libhwui.so` in allowlisted processes configured via `/data/adb/sony_heif_entry/targets.txt` (no rebuild needed to add or remove apps). Standard phone HEIC stays on the stock decoder. Compatible Android 14+ setups also display HLG Ultra HDR highlights. |
+| Select and import original HIF files manually over Wi-Fi in Creators' App | [Creators HEIF Wi-Fi](creators-heif-lsposed/README.md) (`0.2.0`) · LSPosed | Handles manual transfer. Pair with Entry (`0.3.2+`) for thumbnails and CTB-cropped previews. Keeps your global size preference and leaves auto import, USB transfer and camera push unchanged. |
 
-## License
+Install the Entry ARM64 ZIP in your root manager and reboot (use a full reboot rather than repeated soft reboots). For Wi-Fi import, also install the Wi-Fi module APK, scope it to **Creators' App** (`jp.co.sony.ips.portalapp`) only in LSPosed, then force-stop and reopen the app. Both modules leave the stock APK and system partition intact. See each guide for configuration and removal instructions.
 
-- [sony-heif-module/LICENSE](sony-heif-module/LICENSE) (MIT) · [Third-party notices](sony-heif-module/THIRD_PARTY.md)
-- [creators-heif-lsposed/LICENSE](creators-heif-lsposed/LICENSE) (MIT) · [Third-party notices](creators-heif-lsposed/THIRD_PARTY.md)
-- [sony-heif-editor/LICENSE](sony-heif-editor/LICENSE) (MIT) · Shares vendored `heic-rs` notices in [sony-heif-module/THIRD_PARTY.md](sony-heif-module/THIRD_PARTY.md)
+**Test coverage.** Tested on a Xiaomi 14 Pro running Android 16 / HyperOS 3.0.308 with KernelSU, Zygisk Next and LSPosed. Verified on Creators' App 3.5.0, 3.6.0 and 3.6.2. Real-device Entry `0.3.3` checks across the default allowlist:
+- **Xiaomi Gallery, WeChat, Creators' App, Xiaomi File Manager (`com.android.fileexplorer`)**: browsing and normal viewing work (Gallery and WeChat verified with HLG Ultra HDR).
+- **QQ (`com.tencent.mobileqq`)**: album preview and standard compressed sending work; sending as "Original" forwards the raw `.HIF` untouched, so recipients without Sony HIF support see thumbnails only and cannot open the original.
+- **Xiaohongshu (`com.xingin.xhs`)**: album thumbnails load, but the publishing pipeline still blocks `.HIF` by its own format check—export a JPEG with Sony HEIF Editor instead.
+
+Other operating systems, galleries and app versions may use different decoding or transfer paths.
+
+<p align="center">
+  <img src="assets/images/gallery-hif-preview.jpg" alt="Viewing a vertical night Sony HIF original directly inside Xiaomi Gallery with Sony HEIF Entry" width="280" />
+  <br /><sub>With <b>Sony HEIF Entry</b> enabled, Xiaomi Gallery renders vertical night Sony <code>.HIF</code> originals directly (<code>HEIF</code> badge, double-tap zoom supported)</sub>
+</p>
+
+## Feedback and development
+
+Please include your device, OS, camera model, shooting format, component and version. Indicate whether the problem occurs while opening a file, previewing, importing or exporting.
+
+For PowerShell build instructions see [Editor](sony-heif-editor/README.md), [Entry](sony-heif-module/README.md) and [Wi-Fi](creators-heif-lsposed/README.md). The editor shares the vendored [heic-rs](sony-heif-module/rust/vendor/heic-rs) decoder. The full decoder tests require local sample files listed in the [test code](sony-heif-editor/rust/src/lib.rs).
+
+MIT licenses for [Editor](sony-heif-editor/LICENSE), [Entry](sony-heif-module/LICENSE) and [Wi-Fi](creators-heif-lsposed/LICENSE). Third-party notices for [the shared decoder and Entry](sony-heif-module/THIRD_PARTY.md) and [Wi-Fi](creators-heif-lsposed/THIRD_PARTY.md).

@@ -4,7 +4,7 @@
 
 A standalone LSPosed module that enables **manual Wi-Fi HEIF (`.HIF`) selection and original-file transfer** in **Sony Creators' App `3.5.0` / `3.6.0+`** (`jp.co.sony.ips.portalapp`, verified on `3.5.0` / `350607302` and `3.6.0` / `360610200`), while preserving the official Sony APK signature, account data, and camera firmware.
 
-Works alongside [Sony HEIF Entry](../sony-heif-module/README.md) (`0.3.0` recommended) so transferred `.HIF` files can also be decoded and displayed inside Android Gallery, Creators' App, and WeChat.
+Pair it with [Sony HEIF Entry](../sony-heif-module/README.md) for previews in Creators' App, Xiaomi Gallery and WeChat. Entry 0.3.2 added cropping for CTB-padded previews sent by the camera; Entry 0.3.3 adds an external target allowlist.
 
 ## Tested Environment
 
@@ -23,7 +23,7 @@ Works alongside [Sony HEIF Entry](../sony-heif-module/README.md) (`0.3.0` recomm
 
 ## Installation & Rollback
 
-1. Install and activate **Sony HEIF Entry** (`0.3.0` Zygisk module) so Android can render Sony `.HIF` thumbnails and photos.
+1. For previews, first install and activate the **Sony HEIF Entry** Zygisk module. Use `0.3.2` or later for cameras that send CTB-padded previews.
 2. Install `creators-heif-wifi-0.2.0.apk`.
 3. Open **LSPosed Manager**, enable **Creators HEIF Wi-Fi**, and select **only** `Sony Creators' App` (`jp.co.sony.ips.portalapp`) in the module scope.
 4. Force-stop and relaunch Creators' App. Connect to your camera over Wi-Fi, browse photos manually, select `.HIF` files, and import them as originals.

@@ -1,10 +1,17 @@
 #include <android/api-level.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <android/log.h>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include "vendor/zygisk.hpp"
 #include "router.h"
 #include "gainmap.h"
@@ -97,14 +104,181 @@ bool hookedGetGainmapAndroidCodec(SkAndroidCodec* self,void* info,SkAndroidCodec
     return true;
 }
 
+constexpr uint32_t kMaxProcessNameBytes = 512u;
+constexpr int kCompanionTimeoutMs = 200;
+
+void setSocketTimeout(int fd,int timeoutMs){
+    struct timeval tv{};
+    tv.tv_sec=timeoutMs/1000;
+    tv.tv_usec=(timeoutMs%1000)*1000;
+    (void)setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    (void)setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+}
+
+bool readFully(int fd,void* buf,size_t len){
+    uint8_t* dst=static_cast<uint8_t*>(buf);
+    size_t done=0;
+    while(done<len){
+        ssize_t n=recv(fd,dst+done,len-done,0);
+        if(n<0){
+            if(errno==EINTR)continue;
+            return false;
+        }
+        if(n==0)return false;
+        done+=static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool writeFully(int fd,const void* buf,size_t len){
+    const uint8_t* src=static_cast<const uint8_t*>(buf);
+    size_t done=0;
+    while(done<len){
+        ssize_t n=send(fd,src+done,len-done,MSG_NOSIGNAL);
+        if(n<0){
+            if(errno==EINTR)continue;
+            return false;
+        }
+        if(n==0)return false;
+        done+=static_cast<size_t>(n);
+    }
+    return true;
+}
+
+struct CompanionConfigCache {
+    pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
+    bool loaded=false;
+    bool filePresent=false;
+    dev_t dev=0;
+    ino_t ino=0;
+    off_t size=0;
+    long mtimeSec=0;
+    long mtimeNsec=0;
+    std::string content;
+};
+
+CompanionConfigCache gCompanionCache;
+
+// Reply codes over companion socket:
+// 0 = config unmatched, 1 = config matched,
+// 2 = fallback unmatched (no config), 3 = fallback matched (no config).
+uint8_t evaluateTargetInCompanion(const char* name){
+    pthread_mutex_lock(&gCompanionCache.mu);
+    struct stat st{};
+    if(stat(kTargetsConfigPath,&st)!=0||!S_ISREG(st.st_mode)){
+        gCompanionCache.loaded=true;
+        gCompanionCache.filePresent=false;
+        gCompanionCache.content.clear();
+        pthread_mutex_unlock(&gCompanionCache.mu);
+        return isDefaultTargetProcess(name)?3u:2u;
+    }
+    const bool unchanged=gCompanionCache.loaded&&gCompanionCache.filePresent&&
+        gCompanionCache.dev==st.st_dev&&gCompanionCache.ino==st.st_ino&&
+        gCompanionCache.size==st.st_size&&
+        gCompanionCache.mtimeSec==static_cast<long>(st.st_mtim.tv_sec)&&
+        gCompanionCache.mtimeNsec==static_cast<long>(st.st_mtim.tv_nsec);
+    if(!unchanged){
+        std::string next;
+        bool readOk=false;
+        int fd=open(kTargetsConfigPath,O_RDONLY|O_CLOEXEC);
+        if(fd>=0){
+            readOk=true;
+            char chunk[4096];
+            while(next.size()<kMaxTargetsConfigBytes){
+                const size_t remain=kMaxTargetsConfigBytes-next.size();
+                const size_t want=remain<sizeof(chunk)?remain:sizeof(chunk);
+                ssize_t n=read(fd,chunk,want);
+                if(n<0){
+                    if(errno==EINTR)continue;
+                    readOk=false;
+                    break;
+                }
+                if(n==0)break;
+                next.append(chunk,static_cast<size_t>(n));
+            }
+            close(fd);
+        }
+        if(readOk){
+            gCompanionCache.loaded=true;
+            gCompanionCache.filePresent=true;
+            gCompanionCache.dev=st.st_dev;
+            gCompanionCache.ino=st.st_ino;
+            gCompanionCache.size=st.st_size;
+            gCompanionCache.mtimeSec=static_cast<long>(st.st_mtim.tv_sec);
+            gCompanionCache.mtimeNsec=static_cast<long>(st.st_mtim.tv_nsec);
+            gCompanionCache.content=std::move(next);
+        }else{
+            pthread_mutex_unlock(&gCompanionCache.mu);
+            return isDefaultTargetProcess(name)?3u:2u;
+        }
+    }
+    const bool matched=matchTargetsConfig(name,gCompanionCache.content);
+    pthread_mutex_unlock(&gCompanionCache.mu);
+    return matched?1u:0u;
+}
+
+// Zygisk daemon owns `client` and closes it once this handler returns.
+void companionHandler(int client){
+    if(client<0)return;
+    setSocketTimeout(client,kCompanionTimeoutMs);
+    uint32_t nameLen=0;
+    if(!readFully(client,&nameLen,sizeof(nameLen))||nameLen==0||nameLen>kMaxProcessNameBytes){
+        return;
+    }
+    char nameBuf[kMaxProcessNameBytes+1];
+    if(!readFully(client,nameBuf,nameLen)){
+        return;
+    }
+    nameBuf[nameLen]='\0';
+    const uint8_t reply=evaluateTargetInCompanion(nameBuf);
+    (void)writeFully(client,&reply,sizeof(reply));
+}
+
 class SonyHeifModule final:public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api* api,JNIEnv* env)override{api_=api;env_=env;}
     void preAppSpecialize(zygisk::AppSpecializeArgs* args)override{
+        selected_=false;
+        selectSource_="default";
+        processName_[0]='\0';
         if(args->nice_name){
             const char* name=env_->GetStringUTFChars(args->nice_name,nullptr);
-            if(name){selected_=isTargetProcess(name);
-                env_->ReleaseStringUTFChars(args->nice_name,name);}
+            if(name){
+                const size_t n=std::strlen(name);
+                const size_t copyLen=n<(sizeof(processName_)-1)?n:(sizeof(processName_)-1);
+                std::memcpy(processName_,name,copyLen);
+                processName_[copyLen]='\0';
+                if(n>0&&n<=kMaxProcessNameBytes){
+                    bool decided=false;
+                    int cfd=api_->connectCompanion();
+                    if(cfd>=0){
+                        setSocketTimeout(cfd,kCompanionTimeoutMs);
+                        const uint32_t len32=static_cast<uint32_t>(n);
+                        uint8_t reply=0;
+                        if(writeFully(cfd,&len32,sizeof(len32))&&
+                           writeFully(cfd,name,n)&&
+                           readFully(cfd,&reply,sizeof(reply))){
+                            decided=true;
+                            if(reply==1u){
+                                selected_=true;
+                                selectSource_="config";
+                            }else if(reply==0u){
+                                selected_=false;
+                                selectSource_="config";
+                            }else{
+                                selected_=(reply==3u);
+                                selectSource_="default-no-config";
+                            }
+                        }
+                        close(cfd);
+                    }
+                    if(!decided){
+                        selected_=isDefaultTargetProcess(name);
+                        selectSource_="default-no-companion";
+                    }
+                }
+                env_->ReleaseStringUTFChars(args->nice_name,name);
+            }
         }
         if(!selected_)api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
@@ -118,7 +292,9 @@ public:
         api_->pltHookRegister(st.st_dev,st.st_ino,"_Z17createHeifDecoderv",reinterpret_cast<void*>(hookedFactory),&original);
         bool ok=api_->pltHookCommit();
         if(original)originalFactory=reinterpret_cast<HeifFactory>(original);
-        __android_log_print(ANDROID_LOG_INFO,"SonyHeif","PLT hook commit=%d original=%p pid=%d",ok,original,getpid());
+        __android_log_print(ANDROID_LOG_INFO,"SonyHeif",
+            "PLT hook commit=%d process=%s source=%s original=%p pid=%d",
+            ok,processName_,selectSource_,original,getpid());
 
         // Optional Android 14+ Gainmap PLT hook: silently degrades to Display P3 SDR on older APIs
         // or devices missing any required libhwui Skia symbol.
@@ -139,11 +315,12 @@ public:
             bool gmOk=api_->pltHookCommit();
             if(origGainmap)originalGetGainmap=reinterpret_cast<GetGainmapAndroidCodecFn>(origGainmap);
             __android_log_print(ANDROID_LOG_INFO,"SonyHeif",
-                "Optional Gainmap PLT hook commit=%d api=%d original=%p pid=%d",gmOk,apiLevel,origGainmap,getpid());
+                "Optional Gainmap PLT hook commit=%d process=%s api=%d original=%p pid=%d",
+                gmOk,processName_,apiLevel,origGainmap,getpid());
         }else{
             __android_log_print(ANDROID_LOG_INFO,"SonyHeif",
-                "Gainmap hook skipped (api=%d syms=%d/%d/%d); using Display P3 SDR fallback",
-                apiLevel,syms.getGainmapAndroidCodec!=nullptr,
+                "Gainmap hook skipped (process=%s api=%d syms=%d/%d/%d); using Display P3 SDR fallback",
+                processName_,apiLevel,syms.getGainmapAndroidCodec!=nullptr,
                 syms.skDataMakeWithCopy!=nullptr,syms.skAndroidCodecMakeFromData!=nullptr);
         }
         // Never unload this library after attempting a hook: installed pointers must remain valid.
@@ -151,7 +328,12 @@ public:
     void preServerSpecialize(zygisk::ServerSpecializeArgs*)override{api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);}
 private:
     static void log(const char* msg){__android_log_print(ANDROID_LOG_WARN,"SonyHeif","%s",msg);}
-    zygisk::Api* api_=nullptr;JNIEnv* env_=nullptr;bool selected_=false;
+    zygisk::Api* api_=nullptr;
+    JNIEnv* env_=nullptr;
+    bool selected_=false;
+    const char* selectSource_="default";
+    char processName_[128]={};
 };
 }
 REGISTER_ZYGISK_MODULE(SonyHeifModule)
+REGISTER_ZYGISK_COMPANION(companionHandler)

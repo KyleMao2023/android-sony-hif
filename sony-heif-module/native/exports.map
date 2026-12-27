@@ -1,4 +1,4 @@
 {
-  global: zygisk_module_entry; sony_heif_create_decoder; __cfi_check;
+  global: zygisk_module_entry; zygisk_companion_entry; sony_heif_create_decoder; __cfi_check;
   local: *;
 };

@@ -37,7 +37,7 @@ $needed=@([regex]::Matches($elf,'Shared library: \[([^\]]+)\]') | ForEach-Object
 if(($needed -join ',') -ne 'libc.so,libdl.so,liblog.so,libm.so'){throw "Unexpected runtime dependencies: $needed"}
 $symbols=(& (Join-Path $llvm 'llvm-nm.exe') --dynamic --defined-only $moduleSo) -join "`n"
 if($LASTEXITCODE -ne 0){throw 'Export inspection failed'}
-foreach($symbol in @('zygisk_module_entry','sony_heif_create_decoder','__cfi_check')){
+foreach($symbol in @('zygisk_module_entry','zygisk_companion_entry','sony_heif_create_decoder','__cfi_check')){
     if($symbols -notmatch "(?m)\s$symbol`$"){throw "Missing export: $symbol"}
 }
 $boundarySymbols=(& (Join-Path $llvm 'llvm-nm.exe') --undefined-only (Join-Path $projectRoot 'build\zygisk-boundary.o')) -join "`n"
